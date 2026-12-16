@@ -1,0 +1,11 @@
+# NVIDIA GPU (Windows or Linux) requirements for caramel_torch.py. CUDA 12.8 build of PyTorch,
+# which covers RTX 20xx through RTX 50xx (Blackwell).
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.9.1
+safetensors
+tokenizers==0.22.2
+numpy==2.2.6
+scipy==1.15.3
+soundfile==0.13.1
+pyloudnorm==0.2.0
+huggingface-hub==0.36.2

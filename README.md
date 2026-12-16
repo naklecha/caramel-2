@@ -8,6 +8,8 @@ You type a sentence and it says it like a person would. It can laugh, hesitate a
 
 It was built entirely on [Cloudy](https://cloudy.so).
 
+> **This fork adds Windows and NVIDIA GPU support.** See [WINDOWS.md](WINDOWS.md) for `caramel_torch.py`, a PyTorch/CUDA port of the same model.
+
 - [Listen to it](https://cloudy.so/caramel), the post has 16 clips
 - [Download the model](https://huggingface.co/naklecha/caramel-2) from Hugging Face
 - It's free to use, including commercially
