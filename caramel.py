@@ -1,6 +1,7 @@
 """Caramel-2: text to speech on Apple Silicon, with MLX."""
 
 import argparse
+from functools import partial
 import json
 import math
 import re
@@ -136,10 +137,9 @@ class Attention(nn.Module):
         v = v.reshape(B, 1, self.kv_heads, self.head_dim).transpose(0, 2, 1, 3)
         if rope is not None:
             q, k = _apply_rope(q, k, *rope)
-        idx = mx.arange(kc.shape[2], dtype=mx.int32)[None, None, :, None]
-        w = idx == pos
-        kc = mx.where(w, k, kc)
-        vc = mx.where(w, v, vc)
+        pos_vec = pos.reshape(1)
+        kc = mx.slice_update(kc, k, pos_vec, axes=[2])
+        vc = mx.slice_update(vc, v, pos_vec, axes=[2])
         out = mx.fast.scaled_dot_product_attention(q, kc, vc, scale=self.scale, mask=mask)
         return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, 1, self.q_dim)), kc, vc
 
@@ -331,9 +331,17 @@ class CaramelAcousticModel(nn.Module):
 # Caramel-2 Audio Vocoder
 # ---------------------------------------------------------------------------
 
-def _snake(x: mx.array, a: mx.array) -> mx.array:
+@partial(mx.compile, shapeless=True)
+def _snake(x: mx.array, a: mx.array, inv_a: mx.array) -> mx.array:
     s = mx.sin(a * x)
-    return x + (1.0 / (a + 1e-9)) * (s * s)
+    return x + inv_a * (s * s)
+
+
+@partial(mx.compile, shapeless=True)
+def _sr_snake(x: mx.array, sr_s: mx.array, sr_b: mx.array, a: mx.array, inv_a: mx.array) -> mx.array:
+    y = x * sr_s + sr_b
+    s = mx.sin(a * y)
+    return y + inv_a * (s * s)
 
 
 def _cconv(x: mx.array, w: mx.array, b: mx.array, pad: int, dil: int = 1, groups: int = 1) -> mx.array:
@@ -342,25 +350,75 @@ def _cconv(x: mx.array, w: mx.array, b: mx.array, pad: int, dil: int = 1, groups
     return mx.conv1d(x, w, stride=1, padding=0, dilation=dil, groups=groups) + b
 
 
+_METAL_OK = hasattr(mx, "metal") and mx.metal.is_available()
+
+_FUSED_DW_SRC = """
+    uint idx = thread_position_in_grid.x;
+    uint B = x_shape[0], L = x_shape[1], C = x_shape[2], P = ctx_shape[1];
+    if (idx >= B * L * C) return;
+    uint c = idx % C;
+    uint tmp = idx / C;
+    uint t = tmp % L;
+    uint b = tmp / L;
+
+    float acc = bias[c];
+    float a0v = a0[c], inv_a0v = inv_a0[c];
+    uint base_x = b * L * C + c;
+    uint base_ctx = b * P * C + c;
+    uint w_base = c * 7;
+
+    for (int k = 0; k < 7; ++k) {
+        int ti = int(t) - (6 - k) * int(D);
+        float xv = (ti >= 0) ? x[base_x + uint(ti) * C] : ctx[base_ctx + uint(int(P) + ti) * C];
+        float s = metal::sin(a0v * xv);
+        acc += (xv + inv_a0v * s * s) * w[w_base + uint(k)];
+    }
+    float s2 = metal::sin(a2[c] * acc);
+    out[idx] = acc + inv_a2[c] * s2 * s2;
+"""
+
+_FUSED_DW_KERNEL = (
+    mx.fast.metal_kernel(
+        name="caramel_snake_dw7_snake",
+        input_names=["x", "ctx", "w", "bias", "a0", "inv_a0", "a2", "inv_a2"],
+        output_names=["out"],
+        source=_FUSED_DW_SRC,
+    ) if _METAL_OK else None
+)
+
+
 class CaramelVocoder:
     def __init__(self, path: Path, rates: List[int]):
         sd = {k: v.astype(mx.float32) for k, v in mx.load(str(path)).items()}
         self.rates = rates
         self.in0_w, self.in0_b, self.in0_g = sd["in0.w"], sd["in0.b"], int(sd["in0.w"].shape[0])
-        self.in1_w, self.in1_b = sd["in1.w"], sd["in1.b"]
+        self.in1_w_t, self.in1_b = sd["in1.w"][:, 0, :].T, sd["in1.b"]
         self.blocks = []
         for bi, stride in enumerate(rates):
             bp = f"b{bi}"
-            pad = math.ceil(stride / 2)
+            up_w = sd[f"{bp}.up_w"]
+            c_out, k_size, c_in = up_w.shape
+            assert k_size == 2 * stride, f"Expected kernel size 2*stride for {bp}, got {k_size} vs {2 * stride}"
+            up_w_mat = up_w.transpose(2, 1, 0).reshape(c_in, k_size * c_out)
+            up_a = sd[f"{bp}.up_a"]
+            inv_up_a = 1.0 / (up_a + 1e-9)
             rus = []
             for ri, dil in enumerate((1, 3, 9)):
                 rp = f"{bp}.r{ri}"
-                rus.append((sd[f"{rp}.a0"], sd[f"{rp}.w1"], sd[f"{rp}.b1"], int(sd[f"{rp}.w1"].shape[0]),
-                            dil, 6 * dil, sd[f"{rp}.a2"], sd[f"{rp}.w3"], sd[f"{rp}.b3"]))
-            self.blocks.append((sd[f"{bp}.sr_scale"], sd[f"{bp}.sr_bias"], sd[f"{bp}.up_a"],
-                                sd[f"{bp}.up_w"], sd[f"{bp}.up_b"], stride, pad * 2 - (stride % 2), rus))
-        self.out_a, self.out_w, self.out_b = sd["out.a"], sd["out.w"], sd["out.b"]
-        mx.eval(*sd.values())
+                w1 = sd[f"{rp}.w1"]
+                assert w1.shape == (c_out, 7, 1), f"Expected depthwise 7-tap kernel for {rp}, got {w1.shape}"
+                a0 = sd[f"{rp}.a0"].reshape(-1)
+                a2 = sd[f"{rp}.a2"].reshape(-1)
+                rus.append((a0, 1.0 / (a0 + 1e-9), w1, sd[f"{rp}.b1"], c_out, dil, 6 * dil,
+                            a2, 1.0 / (a2 + 1e-9), sd[f"{rp}.w3"][:, 0, :].T, sd[f"{rp}.b3"]))
+            self.blocks.append((sd[f"{bp}.sr_scale"], sd[f"{bp}.sr_bias"], up_a, inv_up_a,
+                                up_w_mat, sd[f"{bp}.up_b"], stride, c_out, rus))
+        self.out_a = sd["out.a"]
+        self.inv_out_a = 1.0 / (self.out_a + 1e-9)
+        self.out_w, self.out_b = sd["out.w"], sd["out.b"]
+        del sd
+        mx.eval(self.in0_w, self.in0_b, self.in1_w_t, self.in1_b, self.blocks,
+                self.out_a, self.inv_out_a, self.out_w, self.out_b)
 
     def decode(self, latents: mx.array, state: Optional[dict] = None) -> np.ndarray:
         """Decode a full utterance or carry convolution history between live chunks."""
@@ -376,27 +434,45 @@ class CaramelVocoder:
             return _cconv(x, w, b, pad=pad, dil=dil, groups=groups)
 
         x = causal("in", latents.astype(mx.float32), self.in0_w, self.in0_b, 6, self.in0_g)
-        x = _cconv(x, self.in1_w, self.in1_b, pad=0)
-        for i, (sr_s, sr_b, up_a, up_w, up_b, stride, trim, rus) in enumerate(self.blocks):
-            x = _snake(x * sr_s + sr_b, up_a)
-            x = mx.conv_transpose1d(x, up_w, stride=stride, padding=0)
-            if state is not None and trim:
-                # A transposed convolution overlaps the next block by one stride.
-                # Accumulate that tail before bias or the nonlinear residual layers.
-                tail = x[:, -trim:, :]
-                x = x[:, :-trim, :]
-                if i in state:
-                    x = mx.concatenate([x[:, :trim, :] + state[i], x[:, trim:, :]], axis=1)
-                state[i] = tail
-            elif trim:
-                x = x[:, :-trim, :]
-            x = x + up_b
-            for j, (a0, w1, b1, g1, dil, pad, a2, w3, b3) in enumerate(rus):
-                y = causal((i, j), _snake(x, a0), w1, b1, pad, g1, dil)
-                x = x + _cconv(_snake(y, a2), w3, b3, pad=0)
+        x = x @ self.in1_w_t + self.in1_b
+        for i, (sr_s, sr_b, up_a, inv_up_a, up_w_mat, up_b, stride, c_out, rus) in enumerate(self.blocks):
+            x = _sr_snake(x, sr_s, sr_b, up_a, inv_up_a)
+            # A transposed convolution with kernel_size = 2*stride overlaps the next frame/block by one stride.
+            # Compute both halves in one matmul and accumulate that tail before bias or the residual layers.
+            B, L, _ = x.shape
+            y = (x @ up_w_mat).reshape(B, L, 2 * stride, c_out)
+            head, tail = y[:, :, :stride, :], y[:, :-1, stride:, :]
+            prev_tail = state.get(i) if state is not None else None
+            if prev_tail is None:
+                prev_tail = mx.zeros((B, 1, stride, c_out), dtype=y.dtype)
+            if state is not None:
+                state[i] = y[:, -1:, stride:, :]
+            x = (head + mx.concatenate([prev_tail, tail], axis=1)).reshape(B, L * stride, c_out) + up_b
+            L_out = L * stride
+            grid = ((B * L_out * c_out + 255) // 256 * 256, 1, 1)
+            for j, (a0, inv_a0, w1, b1, g1, dil, pad, a2, inv_a2, w3_t, b3) in enumerate(rus):
+                if _METAL_OK:
+                    key = (i, j)
+                    ctx = state.get(key) if state is not None else None
+                    if ctx is None:
+                        ctx = mx.zeros((B, pad, c_out), dtype=mx.float32)
+                    y = _FUSED_DW_KERNEL(
+                        inputs=[x, ctx, w1[:, :, 0], b1, a0, inv_a0, a2, inv_a2],
+                        template=[("D", dil)],
+                        grid=grid,
+                        threadgroup=(256, 1, 1),
+                        output_shapes=[(B, L_out, c_out)],
+                        output_dtypes=[mx.float32],
+                    )[0]
+                    if state is not None:
+                        state[key] = x[:, -pad:, :] if L_out >= pad else mx.concatenate([ctx[:, -(pad - L_out):, :], x], axis=1)
+                else:
+                    y = causal((i, j), _snake(x, a0, inv_a0), w1, b1, pad, g1, dil)
+                    y = _snake(y, a2, inv_a2)
+                x = x + (y @ w3_t + b3)
             if state is None:
                 mx.eval(x)
-        x = mx.tanh(causal("out", _snake(x, self.out_a), self.out_w, self.out_b, 6))
+        x = mx.tanh(causal("out", _snake(x, self.out_a, self.inv_out_a), self.out_w, self.out_b, 6))
         mx.eval(x, state or {})
         return np.array(x[0, :, 0], dtype=np.float32)
 
@@ -589,9 +665,26 @@ class CaramelEngine:
         self.model.load_checkpoint(weights_dir / "model.safetensors")
         self.vocoder = CaramelVocoder(weights_dir / "vocoder.safetensors", self.cfg["vocoder_rates"])
 
+        self._proj_steps: Dict[int, object] = {}
         self._flow_steps: Dict[int, object] = {}
         self._ar_steps: Dict[Tuple[int, int], object] = {}
         self._sched_cache: Dict[Tuple[int, str], Tuple[mx.array, mx.array, mx.array, int]] = {}
+
+    def _get_proj_step(self, batch_size: int = 1):
+        if batch_size not in self._proj_steps:
+            m = self.model
+            b = int(batch_size)
+
+            def proj(lm_h, res_h, prefix_cond):
+                mu = mx.concatenate([m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)], axis=-1).reshape(b, 2, -1)
+                both_mu = mx.concatenate([mu, mx.zeros_like(mu)], axis=0)
+                cp = m.estimator.cond_proj(prefix_cond)
+                both_cond = mx.concatenate([cp, cp], axis=0)
+                stop = mx.argmax(m.stop_head(nn.silu(m.stop_proj(lm_h))), axis=-1)
+                return both_mu, both_cond, stop
+
+            self._proj_steps[batch_size] = mx.compile(proj)
+        return self._proj_steps[batch_size]
 
     def _get_schedule(self, n_steps: int, schedule: str = "cosine125_180"):
         key = (n_steps, schedule)
@@ -626,20 +719,20 @@ class CaramelEngine:
         if key not in self._ar_steps:
             m = self.model
             nb, nr = len(m.base_lm.layers), len(m.residual_lm.layers)
+            idx = mx.arange(cache_len, dtype=mx.int32)
+            zero_arr = mx.array(0.0, dtype=mx.bfloat16)
+            neg_inf = mx.array(-1e9, dtype=mx.bfloat16)
 
-            def step(lm_h, pred_feat, pos, *caches):
+            def step(pred_feat, pos, *caches):
                 bk, bv = list(caches[:nb]), list(caches[nb:2 * nb])
                 rk, rv = list(caches[2 * nb:2 * nb + nr]), list(caches[2 * nb + nr:])
-                stop = mx.argmax(m.stop_head(nn.silu(m.stop_proj(lm_h))), axis=-1)
                 emb = m.enc_to_lm_proj(m.feat_encoder(pred_feat[:, None, :, :]))
-                idx = mx.arange(cache_len, dtype=mx.int32)
-                mask = mx.where(idx <= pos, mx.array(0.0, dtype=mx.bfloat16),
-                                mx.array(-1e9, dtype=mx.bfloat16))[None, None, None, :]
+                mask = mx.where(idx <= pos, zero_arr, neg_inf)[None, None, None, :]
                 nlm, nbk, nbv = m.base_lm.step(emb, bk, bv, pos, mask)
                 nlm_q = m.fsq_layer(nlm)
                 rin = m.fusion_concat_proj(mx.concatenate([nlm_q, emb], axis=-1))
                 nres, nrk, nrv = m.residual_lm.step(rin, rk, rv, pos, mask)
-                return (stop, nlm_q[:, 0, :], nres[:, 0, :], *nbk, *nbv, *nrk, *nrv)
+                return (nlm_q[:, 0, :], nres[:, 0, :], *nbk, *nbv, *nrk, *nrv)
 
             self._ar_steps[key] = mx.compile(step)
         return self._ar_steps[key]
@@ -659,10 +752,12 @@ class CaramelEngine:
 
         prefix_len = ref_prefix_len + len(text_ids)
         cap = min(4096, 6 * (len(text_ids) - 1) + 10)
-        cache_len = 512
+        cache_len = 256
         while cache_len < prefix_len + cap + 4:
             cache_len *= 2
         cache_len = min(cache_len, self.max_length)
+        if prefix_len + 1 >= cache_len:
+            raise ValueError("The text is too long. Split it into shorter pieces.")
         cap = min(cap, max(1, cache_len - prefix_len - 1))
 
         m = self.model
@@ -686,36 +781,49 @@ class CaramelEngine:
         return lm_h, res_h, prefix_cond, caches, prefix_len, cap, cache_len
 
     def _patches(self, text: str, voice: str, seed: int, steps: int, style: str,
-                 schedule: str) -> Iterator[mx.array]:
+                 schedule: str, low_ttfa: bool = False) -> Iterator[mx.array]:
         lm_h, res_h, prefix_cond, caches, prefix_len, cap, cache_len = self._prepare_prefix(
             text, voice, style, schedule
         )
-        m = self.model
         mx.random.seed(int(seed))
         dts, ws, t_embs, zero = self._get_schedule(steps, schedule)
+        proj_step = self._get_proj_step(1)
         flow_step = self._get_flow_step(1)
         ar_step = self._get_ar_step(cache_len, 1)
         noise = mx.random.normal((cap, 1, self.patch_size, self.feat_dim), dtype=mx.bfloat16)
         mx.eval(lm_h, res_h, prefix_cond, noise, *caches)
 
         for i in range(cap):
-            mu = mx.concatenate([m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)], axis=-1).reshape(1, 2, -1)
-            both_mu = mx.concatenate([mu, mx.zeros_like(mu)], axis=0)
-            cp = m.estimator.cond_proj(prefix_cond)
-            both_cond = mx.concatenate([cp, cp], axis=0)
+            both_mu, both_cond, stop = proj_step(lm_h, res_h, prefix_cond)
+            if i > 2:
+                mx.async_eval(stop)
 
             x = noise[i]
             for j in range(zero, steps):
                 x = flow_step(x, both_mu, t_embs[j], both_cond, ws[j], dts[j])
             pred = x
 
-            out = ar_step(lm_h, pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
-            stop, lm_h, res_h, caches = out[0], out[1], out[2], out[3:]
-            prefix_cond = pred
-            mx.eval(stop, pred, lm_h, res_h, *caches)
-            yield pred
+            if low_ttfa and i < 3:
+                # Yield the first 3 patches straight from flow before running the LM update,
+                # keeping first-audio latency low while building a buffer before 2-patch chunks.
+                mx.eval(pred)
+                yield pred
+                out = ar_step(pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
+                lm_h, res_h, caches = out[0], out[1], out[2:]
+                prefix_cond = pred
+                mx.async_eval(lm_h, res_h, *caches)
+                continue
+
             if i > 2 and int(stop[0].item()) == 1:
+                mx.eval(pred)
+                yield pred
                 break
+
+            out = ar_step(pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
+            lm_h, res_h, caches = out[0], out[1], out[2:]
+            prefix_cond = pred
+            mx.eval(pred, lm_h, res_h, *caches)
+            yield pred
 
     def _patches_batch(self, text: str, voice: str, seed: int, steps: int, style: str,
                        schedule: str, batch_size: int) -> list:
@@ -728,7 +836,6 @@ class CaramelEngine:
         lm_h, res_h, prefix_cond, caches, prefix_len, cap, cache_len = self._prepare_prefix(
             text, voice, style, schedule
         )
-        m = self.model
         lm_h = mx.repeat(lm_h, b, axis=0)
         res_h = mx.repeat(res_h, b, axis=0)
         prefix_cond = mx.repeat(prefix_cond, b, axis=0)
@@ -741,6 +848,7 @@ class CaramelEngine:
         noise = mx.concatenate(noises, axis=1)
 
         dts, ws, t_embs, zero = self._get_schedule(steps, schedule)
+        proj_step = self._get_proj_step(b)
         flow_step = self._get_flow_step(b)
         ar_step = self._get_ar_step(cache_len, b)
         mx.eval(lm_h, res_h, prefix_cond, noise, *caches)
@@ -751,35 +859,36 @@ class CaramelEngine:
         runaway_cap = cap
 
         for i in range(cap):
-            mu = mx.concatenate([m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)], axis=-1).reshape(b, 2, -1)
-            both_mu = mx.concatenate([mu, mx.zeros_like(mu)], axis=0)
-            cp = m.estimator.cond_proj(prefix_cond)
-            both_cond = mx.concatenate([cp, cp], axis=0)
+            both_mu, both_cond, stop = proj_step(lm_h, res_h, prefix_cond)
+            if i > 2:
+                mx.async_eval(stop)
 
             x = noise[i]
             for j in range(zero, steps):
                 x = flow_step(x, both_mu, t_embs[j], both_cond, ws[j], dts[j])
             pred = x
 
-            out = ar_step(lm_h, pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
-            stop, lm_h, res_h, caches = out[0], out[1], out[2], out[3:]
-            prefix_cond = pred
-            mx.eval(stop, pred, lm_h, res_h, *caches)
-
-            stops = stop.tolist()
-            for k in range(b):
-                if not done[k]:
+            if i > 2:
+                stops = stop.tolist()
+                for k in range(b):
+                    if not done[k]:
+                        seqs[k].append(pred[k:k + 1])
+                        if int(stops[k]) == 1:
+                            done[k] = True
+                            finish_lens.append(i + 1)
+                if len(finish_lens) >= (b + 1) // 2:
+                    runaway_cap = min(cap, int(np.median(finish_lens) * 1.35) + 4)
+                if all(done) or i + 1 >= runaway_cap:
+                    mx.eval(pred)
+                    break
+            else:
+                for k in range(b):
                     seqs[k].append(pred[k:k + 1])
-                    if i > 2 and int(stops[k]) == 1:
-                        done[k] = True
-                        finish_lens.append(i + 1)
 
-            if all(done):
-                break
-            if len(finish_lens) >= (b + 1) // 2:
-                runaway_cap = min(cap, int(np.median(finish_lens) * 1.35) + 4)
-            if i + 1 >= runaway_cap:
-                break
+            out = ar_step(pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
+            lm_h, res_h, caches = out[0], out[1], out[2:]
+            prefix_cond = pred
+            mx.eval(pred, lm_h, res_h, *caches)
 
         return [(mx.concatenate(seqs[k], axis=1), done[k]) for k in range(b)]
 
@@ -787,7 +896,10 @@ class CaramelEngine:
         """Yield contiguous mono samples as the model speaks, without writing a file."""
         state = {}
         pending = []
-        for patch in self._patches(text, voice, 697, 7, "normal", "cosine125_180"):
+        for idx, patch in enumerate(self._patches(text, voice, 697, 7, "normal", "cosine125_180", low_ttfa=True)):
+            if idx < 3:  # 160 ms chunks while playback builds a buffer cushion
+                yield self.vocoder.decode(patch, state)
+                continue
             pending.append(patch)
             if len(pending) == 2:  # 320 ms of audio
                 yield self.vocoder.decode(mx.concatenate(pending, axis=1), state)
