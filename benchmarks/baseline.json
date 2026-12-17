@@ -1,0 +1,717 @@
+{
+  "benchmark_config": {
+    "refs_dir": "/home/Astitva/caramel-2-recomped/benchmarks/refs",
+    "refs_used": false,
+    "seed": 20261217,
+    "suites": [
+      "startup",
+      "tokenizer",
+      "schedule",
+      "master_audio",
+      "score_candidates",
+      "vocoder",
+      "engine_load",
+      "web"
+    ],
+    "timing_repeats": {
+      "guidance_schedule": 5,
+      "master_audio": 5,
+      "score_candidates": 5,
+      "time_table": 5,
+      "tokenizer": 5,
+      "vocoder_decode": 3,
+      "web": 25
+    },
+    "tolerances": {
+      "master_out": {
+        "max_abs": 1e-05,
+        "rms": 1e-06
+      },
+      "schedule_t": {
+        "max_abs": 1e-06,
+        "rms": 1e-06
+      },
+      "schedule_w": {
+        "max_abs": 1e-06,
+        "rms": 1e-06
+      },
+      "score_indices": {
+        "max_abs": 0,
+        "rms": 0
+      },
+      "time_table_out": {
+        "max_abs": 0.5,
+        "rms": 0.01
+      },
+      "vocoder_out": {
+        "max_abs": 0.0001,
+        "rms": 1e-05
+      }
+    }
+  },
+  "digests": {
+    "engine_load": {
+      "engine_checks_sha256": "3cd1ab3f7c11130c8b097909d87919acbe5f0abe5f056934afc6fa8a69e4294c"
+    },
+    "master_audio": {
+      "master_params": {
+        "sample_rate": 48000,
+        "signal_len": 120000
+      },
+      "master_sha256": "0c66feb2fc68fc4fe4010e715e7be4d0e76189412ef681a0a66b6d2ca06b4704"
+    },
+    "schedule": {
+      "schedule_t_w_sha256": "e14811f0a385ab088ff1a73c8308f386f6755439974ca1f842a8cec6da34001d"
+    },
+    "score_candidates": {
+      "score_indices_sha256": "0972776a418eb1a4d68561c9dde5696960002939360bd436039edbf02b335c02"
+    },
+    "startup": {},
+    "tokenizer": {
+      "text_ids_sha256": "0abd5b5ee19dd539508f677f9305f23c82dd058357ec0c30f95ac0b116675593",
+      "token_count": 20
+    },
+    "vocoder": {
+      "vocoder_out_sha256": "5d2ee8988fe158a1e3d0b834046d955205d494e3ed77ca1b7cc366d5a1339a2b"
+    },
+    "web": {
+      "get_audio": "4dea262aa1c004ed88cfc0a13e080c060a769ce5870a173d1b0d68c2e8fc9549",
+      "get_list_150": "e14571c2311895d91576238f4c4034b9e5b16ac3711c6bcfc921dd9d3703ebcf",
+      "get_root": "69e32670d29817415ccf0fa4fe149e4d5a96ddd13e5b2afcd575876be406135b",
+      "post_generate": "0a8c748791df34865e0426741b552bd615b5044506463464fba34d4e9ea9e925"
+    }
+  },
+  "fidelity": {
+    "all_passed": true,
+    "baseline_created": true,
+    "checks": [
+      {
+        "check": "schedule.guidance_schedule.correctness",
+        "detail": {
+          "all_finite": true,
+          "shapes": {
+            "t": [
+              17
+            ],
+            "w": [
+              16
+            ]
+          },
+          "zero": 1
+        },
+        "passed": true
+      },
+      {
+        "check": "vocoder.decode_4frames.fidelity.streaming_vs_full",
+        "detail": {
+          "max_abs_diff": 2.7474015951156616e-07,
+          "rms_diff": 1.7894231078551505e-08,
+          "tolerance": {
+            "max_abs": 0.0001,
+            "rms": 1e-05
+          }
+        },
+        "passed": true
+      },
+      {
+        "check": "web.correctness",
+        "detail": {
+          "bad_host_rejected_403": true,
+          "invalidation_added_file_visible": true
+        },
+        "passed": true
+      }
+    ],
+    "errors": []
+  },
+  "harness": "bench.py",
+  "harness_sha256": "ec41eeac7744123b3f40de8a544f600d8f1124edcf330b2f81cbac98ca1bce1e",
+  "metadata": {
+    "cpu": {
+      "logical_cpus": 4,
+      "model": "Intel(R) Core(TM) i3-7020U CPU @ 2.30GHz"
+    },
+    "ffmpeg": {
+      "path": "/usr/bin/ffmpeg",
+      "version": "ffmpeg version n9.1 Copyright (c) 2000-2026 the FFmpeg developers"
+    },
+    "git": {
+      "commit": "00399c6c58f1f36e2fb218b3fc3773cb793665fc",
+      "tracked_dirty": false
+    },
+    "gpu": {
+      "nvidia_devices": []
+    },
+    "machine": "x86_64",
+    "memory": {
+      "mem_available_gib": 2.235,
+      "mem_total_gib": 3.68,
+      "swap_total_gib": 5.518
+    },
+    "packages": {
+      "huggingface-hub": "0.36.2",
+      "mlx": "0.32.5",
+      "mlx-cpu": "0.32.5",
+      "numpy": "2.2.6",
+      "pyloudnorm": "0.2.0",
+      "scipy": "1.15.3",
+      "soundfile": "0.13.1",
+      "tokenizers": "0.22.2"
+    },
+    "platform": "Linux-7.3.7-zen1-1-zen-x86_64-with-glibc2.44",
+    "python": "3.12.16",
+    "python_executable": "/home/Astitva/caramel-2-recomped/.venv/bin/python",
+    "system": "Linux",
+    "timestamp_utc": "2026-12-17T07:16:46Z"
+  },
+  "schema": 1,
+  "suites": {
+    "engine_load": {
+      "digests": {
+        "engine_checks_sha256": "3cd1ab3f7c11130c8b097909d87919acbe5f0abe5f056934afc6fa8a69e4294c"
+      },
+      "peak_rss_mb": 1913.37109375,
+      "status": "ok",
+      "workloads": {
+        "engine_init": {
+          "checks": {
+            "base_layers": 14,
+            "config_patch_size": 4,
+            "residual_layers": 4,
+            "vocoder_blocks": 6,
+            "voices": true
+          },
+          "latency_ms": {
+            "max": 53571.55653099835,
+            "mean": 53571.55653099835,
+            "median": 53571.55653099835,
+            "min": 53571.55653099835,
+            "n": 1,
+            "raw_ms": [
+              53571.55653099835
+            ]
+          }
+        }
+      }
+    },
+    "master_audio": {
+      "digests": {
+        "master_params": {
+          "sample_rate": 48000,
+          "signal_len": 120000
+        },
+        "master_sha256": "0c66feb2fc68fc4fe4010e715e7be4d0e76189412ef681a0a66b6d2ca06b4704"
+      },
+      "peak_rss_mb": 118.046875,
+      "status": "ok",
+      "workloads": {
+        "master_audio": {
+          "fidelity": {
+            "nbytes": 480000,
+            "passed": null,
+            "sha256": "0c66feb2fc68fc4fe4010e715e7be4d0e76189412ef681a0a66b6d2ca06b4704",
+            "shape": [
+              120000
+            ],
+            "status": "baseline_written"
+          },
+          "latency_ms": {
+            "max": 279.48930999991717,
+            "mean": 277.67841079985374,
+            "median": 277.751169000112,
+            "min": 275.3358390000358,
+            "n": 5,
+            "raw_ms": [
+              275.3358390000358,
+              279.48930999991717,
+              277.751169000112,
+              279.44659700006014,
+              276.3691389991436
+            ]
+          },
+          "output_samples": 120000,
+          "throughput": {
+            "unit": "audio_s/s",
+            "value": 9.000862206988558
+          }
+        }
+      }
+    },
+    "schedule": {
+      "digests": {
+        "schedule_t_w_sha256": "e14811f0a385ab088ff1a73c8308f386f6755439974ca1f842a8cec6da34001d"
+      },
+      "peak_rss_mb": 120.12109375,
+      "status": "ok",
+      "workloads": {
+        "guidance_schedule": {
+          "correctness": {
+            "all_finite": true,
+            "passed": true,
+            "shapes": {
+              "t": [
+                17
+              ],
+              "w": [
+                16
+              ]
+            },
+            "zero": 1
+          },
+          "fidelity": {
+            "schedule_t": {
+              "nbytes": 68,
+              "passed": null,
+              "sha256": "e763bf5b10b010c02e28abd6de6576988da6a312fbd3971cfc9dd8942251c11d",
+              "shape": [
+                17
+              ],
+              "status": "baseline_written"
+            },
+            "schedule_w": {
+              "nbytes": 64,
+              "passed": null,
+              "sha256": "5e4a5c5240db224f28da22e3da860bfe04e4a7fc961d266974f5e175370ff334",
+              "shape": [
+                16
+              ],
+              "status": "baseline_written"
+            }
+          },
+          "latency_ms": {
+            "max": 0.029136169499906828,
+            "mean": 0.027763165999931515,
+            "median": 0.027595843500421324,
+            "min": 0.02709773399965343,
+            "n": 5,
+            "raw_ms": [
+              0.02709773399965343,
+              0.027595843500421324,
+              0.027658692500153848,
+              0.029136169499906828,
+              0.027327390499522153
+            ]
+          },
+          "throughput": {
+            "unit": "schedules/s",
+            "value": 36237.34132224414
+          }
+        },
+        "time_table": {
+          "fidelity": {
+            "nbytes": 65536,
+            "passed": null,
+            "sha256": "b8676562323dab95d3490f16e72f935f1aaa6e2546d57613df840e6092d117f7",
+            "shape": [
+              16,
+              1,
+              1,
+              1024
+            ],
+            "status": "baseline_written"
+          },
+          "latency_ms": {
+            "max": 79.79443899967009,
+            "mean": 77.85287740043714,
+            "median": 77.33892399846809,
+            "min": 76.67575200321153,
+            "n": 5,
+            "raw_ms": [
+              76.98859300217009,
+              78.46667899866588,
+              79.79443899967009,
+              76.67575200321153,
+              77.33892399846809
+            ]
+          },
+          "throughput": {
+            "unit": "calls/s",
+            "value": 12.93009972597767
+          }
+        }
+      }
+    },
+    "score_candidates": {
+      "digests": {
+        "score_indices_sha256": "0972776a418eb1a4d68561c9dde5696960002939360bd436039edbf02b335c02"
+      },
+      "peak_rss_mb": 159.8671875,
+      "status": "ok",
+      "workloads": {
+        "score_4_candidates": {
+          "fidelity": {
+            "selected_indices": {
+              "nbytes": 12,
+              "passed": null,
+              "sha256": "0972776a418eb1a4d68561c9dde5696960002939360bd436039edbf02b335c02",
+              "shape": [
+                3
+              ],
+              "status": "baseline_written"
+            }
+          },
+          "latency_ms": {
+            "max": 181.39611299920944,
+            "mean": 169.23659840103937,
+            "median": 168.60803900272003,
+            "min": 163.23104099865304,
+            "n": 5,
+            "raw_ms": [
+              163.23104099865304,
+              181.39611299920944,
+              169.48653100189404,
+              168.60803900272003,
+              163.46126800272032
+            ]
+          },
+          "selected_indices": [
+            0,
+            2,
+            0
+          ],
+          "throughput": {
+            "unit": "calls/s",
+            "value": 5.930915310531947
+          }
+        }
+      }
+    },
+    "startup": {
+      "digests": {},
+      "peak_rss_mb": null,
+      "status": "ok",
+      "workloads": {
+        "cli_help": {
+          "latency_ms": {
+            "max": 1040.7734040018113,
+            "mean": 1036.072525667502,
+            "median": 1034.8805989997345,
+            "min": 1032.5635740009602,
+            "n": 3,
+            "raw_ms": [
+              1040.7734040018113,
+              1032.5635740009602,
+              1034.8805989997345
+            ]
+          }
+        },
+        "import_caramel": {
+          "latency_ms": {
+            "max": 1025.6590959979803,
+            "mean": 1014.9454219996793,
+            "median": 1009.7787919985421,
+            "min": 1009.3983780025155,
+            "n": 3,
+            "raw_ms": [
+              1025.6590959979803,
+              1009.7787919985421,
+              1009.3983780025155
+            ]
+          }
+        },
+        "import_web": {
+          "latency_ms": {
+            "max": 1061.5489310002886,
+            "mean": 1048.5850506665884,
+            "median": 1045.9018250003282,
+            "min": 1038.3043959991483,
+            "n": 3,
+            "raw_ms": [
+              1045.9018250003282,
+              1061.5489310002886,
+              1038.3043959991483
+            ]
+          }
+        }
+      }
+    },
+    "tokenizer": {
+      "digests": {
+        "text_ids_sha256": "0abd5b5ee19dd539508f677f9305f23c82dd058357ec0c30f95ac0b116675593",
+        "token_count": 20
+      },
+      "peak_rss_mb": 147.10546875,
+      "status": "ok",
+      "workloads": {
+        "encode": {
+          "batch_1000_ms": {
+            "max": 37.946309999824734,
+            "mean": 37.159357198834186,
+            "median": 37.191170998994494,
+            "min": 36.09205499742529,
+            "n": 5,
+            "raw_ms": [
+              36.09205499742529,
+              37.946309999824734,
+              37.593324999761535,
+              37.191170998994494,
+              36.973924998164875
+            ]
+          },
+          "latency_ms": {
+            "max": 0.037946309999824734,
+            "mean": 0.03715935719883419,
+            "median": 0.037191170998994494,
+            "min": 0.036092054997425294,
+            "n": 5,
+            "raw_ms": [
+              0.036092054997425294,
+              0.037946309999824734,
+              0.037593324999761535,
+              0.037191170998994494,
+              0.036973924998164875
+            ]
+          },
+          "throughput": {
+            "unit": "encodes/s",
+            "value": 26888.102018272995
+          }
+        }
+      }
+    },
+    "vocoder": {
+      "digests": {
+        "vocoder_out_sha256": "5d2ee8988fe158a1e3d0b834046d955205d494e3ed77ca1b7cc366d5a1339a2b"
+      },
+      "peak_rss_mb": 345.33984375,
+      "status": "ok",
+      "workloads": {
+        "decode_4frames": {
+          "audio_seconds": 0.16,
+          "fidelity": {
+            "full_output": {
+              "nbytes": 30720,
+              "passed": null,
+              "sha256": "5d2ee8988fe158a1e3d0b834046d955205d494e3ed77ca1b7cc366d5a1339a2b",
+              "shape": [
+                7680
+              ],
+              "status": "baseline_written"
+            },
+            "streaming_vs_full": {
+              "max_abs_diff": 2.7474015951156616e-07,
+              "passed": true,
+              "rms_diff": 1.7894231078551505e-08,
+              "tolerance": {
+                "max_abs": 0.0001,
+                "rms": 1e-05
+              }
+            }
+          },
+          "latency_ms": {
+            "max": 4997.641253001348,
+            "mean": 4980.051395999908,
+            "median": 4981.2697599991225,
+            "min": 4961.243174999254,
+            "n": 3,
+            "raw_ms": [
+              4997.641253001348,
+              4981.2697599991225,
+              4961.243174999254
+            ]
+          },
+          "output_shape": [
+            7680
+          ],
+          "throughput": {
+            "unit": "audio_s/s",
+            "value": 0.03212032427652105
+          }
+        },
+        "load": {
+          "latency_ms": {
+            "max": 371.31436799973017,
+            "mean": 371.31436799973017,
+            "median": 371.31436799973017,
+            "min": 371.31436799973017,
+            "n": 1,
+            "raw_ms": [
+              371.31436799973017
+            ]
+          }
+        }
+      }
+    },
+    "web": {
+      "correctness": {
+        "bad_host_rejected_403": true,
+        "invalidation_added_file_visible": true,
+        "passed": true
+      },
+      "digests": {
+        "get_audio": "4dea262aa1c004ed88cfc0a13e080c060a769ce5870a173d1b0d68c2e8fc9549",
+        "get_list_150": "e14571c2311895d91576238f4c4034b9e5b16ac3711c6bcfc921dd9d3703ebcf",
+        "get_root": "69e32670d29817415ccf0fa4fe149e4d5a96ddd13e5b2afcd575876be406135b",
+        "post_generate": "0a8c748791df34865e0426741b552bd615b5044506463464fba34d4e9ea9e925"
+      },
+      "peak_rss_mb": 109.26171875,
+      "status": "ok",
+      "workloads": {
+        "get_audio": {
+          "latency_ms": {
+            "max": 1.5410430023621302,
+            "mean": 1.077780599880498,
+            "median": 1.0585329982859548,
+            "min": 0.8979440026450902,
+            "n": 25,
+            "raw_ms": [
+              1.0503070006961934,
+              1.1006089989678003,
+              1.0959200008073822,
+              1.1499460015329532,
+              1.079877998563461,
+              1.0729819987318479,
+              1.0937799997918773,
+              1.1086919985245913,
+              1.0585329982859548,
+              0.9036660012498032,
+              0.9775920007086825,
+              0.9773120000318158,
+              0.9692140010884032,
+              0.8979440026450902,
+              0.9702149982331321,
+              1.1354859998391476,
+              1.0270429993397556,
+              0.9835149976424873,
+              1.0056279970740434,
+              1.0475150011188816,
+              1.087419001123635,
+              1.5410430023621302,
+              1.4284259996202309,
+              1.2206469982629642,
+              0.9612030007701833
+            ]
+          },
+          "response_bytes": 9644,
+          "throughput": {
+            "unit": "requests/s",
+            "value": 944.70366216194
+          }
+        },
+        "get_list_150": {
+          "latency_ms": {
+            "max": 23.45457599949441,
+            "mean": 16.99541512018186,
+            "median": 16.453340998850763,
+            "min": 15.631852998922113,
+            "n": 25,
+            "raw_ms": [
+              17.82935799928964,
+              16.453340998850763,
+              16.511559999344172,
+              16.26567100174725,
+              15.76540500172996,
+              17.32960300068953,
+              15.71060200149077,
+              18.913651001639664,
+              16.877391000889475,
+              15.8720200015523,
+              18.131427001208067,
+              16.115267000714084,
+              17.024983000737848,
+              16.048376997787273,
+              23.45457599949441,
+              15.631852998922113,
+              16.002926000510342,
+              16.708274000848178,
+              16.09021599870175,
+              18.7214129982749,
+              16.08230900092167,
+              17.433883000194328,
+              16.2608119971992,
+              15.834199999517296,
+              17.81626000229153
+            ]
+          },
+          "response_bytes": 6461,
+          "throughput": {
+            "unit": "requests/s",
+            "value": 60.77792954451307
+          }
+        },
+        "get_root": {
+          "latency_ms": {
+            "max": 1.0303319977538195,
+            "mean": 0.8948619601142127,
+            "median": 0.8918739986256696,
+            "min": 0.7457059982698411,
+            "n": 25,
+            "raw_ms": [
+              0.8196839989977889,
+              0.901847000932321,
+              0.9517899998172652,
+              0.9437059998163022,
+              0.9414960004505701,
+              0.8596599982411135,
+              1.0303319977538195,
+              0.8753550027904566,
+              0.8811559964669868,
+              0.8582180016674101,
+              0.9742290021677036,
+              0.9071970016520936,
+              0.8285750009235926,
+              1.0150549969694111,
+              0.8798540002317168,
+              0.7457059982698411,
+              0.9730580022733193,
+              0.8918739986256696,
+              0.8849609985190909,
+              0.8950670016929507,
+              0.8628290015622042,
+              0.9286650019930676,
+              0.7899580014054663,
+              0.7843179992050864,
+              0.9469590004300699
+            ]
+          },
+          "response_bytes": 13424,
+          "throughput": {
+            "unit": "requests/s",
+            "value": 1121.2346155857742
+          }
+        },
+        "post_generate": {
+          "latency_ms": {
+            "max": 1.2883999988844153,
+            "mean": 1.064947559934808,
+            "median": 1.0446220003359485,
+            "min": 0.909286998648895,
+            "n": 25,
+            "raw_ms": [
+              1.0450349982420448,
+              0.984397000138415,
+              1.0173890004807618,
+              1.0217069975624327,
+              0.909286998648895,
+              0.97715200172388,
+              1.01497400100925,
+              1.0588479999569245,
+              1.0035710001830012,
+              1.2883999988844153,
+              1.0464520019013435,
+              1.1067099985666573,
+              1.0898920008912683,
+              1.0446220003359485,
+              0.9180320012092125,
+              0.9256209996237885,
+              1.1224649970245082,
+              1.0435050025989767,
+              1.008614999591373,
+              1.212717001180863,
+              0.9233980017597787,
+              1.2443790001270827,
+              1.27910299852374,
+              1.1659859992505517,
+              1.1714319989550859
+            ]
+          },
+          "response_bytes": 53,
+          "throughput": {
+            "unit": "requests/s",
+            "value": 957.2840699108403
+          }
+        }
+      }
+    }
+  }
+}

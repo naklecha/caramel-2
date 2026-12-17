@@ -1,0 +1,32 @@
+{
+  "engine_load": {
+    "engine_checks_sha256": "3cd1ab3f7c11130c8b097909d87919acbe5f0abe5f056934afc6fa8a69e4294c"
+  },
+  "master_audio": {
+    "master_params": {
+      "sample_rate": 48000,
+      "signal_len": 120000
+    },
+    "master_sha256": "0c66feb2fc68fc4fe4010e715e7be4d0e76189412ef681a0a66b6d2ca06b4704"
+  },
+  "schedule": {
+    "schedule_t_w_sha256": "e14811f0a385ab088ff1a73c8308f386f6755439974ca1f842a8cec6da34001d"
+  },
+  "score_candidates": {
+    "score_indices_sha256": "0972776a418eb1a4d68561c9dde5696960002939360bd436039edbf02b335c02"
+  },
+  "startup": {},
+  "tokenizer": {
+    "text_ids_sha256": "0abd5b5ee19dd539508f677f9305f23c82dd058357ec0c30f95ac0b116675593",
+    "token_count": 20
+  },
+  "vocoder": {
+    "vocoder_out_sha256": "5d2ee8988fe158a1e3d0b834046d955205d494e3ed77ca1b7cc366d5a1339a2b"
+  },
+  "web": {
+    "get_audio": "4dea262aa1c004ed88cfc0a13e080c060a769ce5870a173d1b0d68c2e8fc9549",
+    "get_list_150": "e14571c2311895d91576238f4c4034b9e5b16ac3711c6bcfc921dd9d3703ebcf",
+    "get_root": "69e32670d29817415ccf0fa4fe149e4d5a96ddd13e5b2afcd575876be406135b",
+    "post_generate": "0a8c748791df34865e0426741b552bd615b5044506463464fba34d4e9ea9e925"
+  }
+}

@@ -1,0 +1,21 @@
+# Modified/added 2026-12-17 by caramel-2-recomped contributors.
+# Native Windows / Linux / CUDA dependencies for the PyTorch backend (Python 3.12).
+# `requirements.txt` remains the upstream Apple Silicon MLX requirements and is unchanged.
+#
+# CPU-only Windows/Linux:
+#   pip install -r requirements-windows.txt
+#
+# NVIDIA CUDA: install the PyTorch wheel built for your CUDA driver first, using
+# PyTorch's CUDA wheel index (replace cu128 with the tag for your CUDA/PyTorch
+# release, see https://pytorch.org/get-started/locally/), then install this file:
+#   pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements-windows.txt
+# If you already installed torch from a CUDA wheel index, pip will reuse it.
+torch==2.16.0
+safetensors==0.8.0
+tokenizers==0.22.2
+numpy==2.2.6
+scipy==1.15.3
+soundfile==0.13.1
+pyloudnorm==0.2.0
+huggingface-hub==0.36.2

@@ -1,19 +1,27 @@
+# Modified 2026-12-17 by caramel-2-recomped contributors (fork of
+# naklecha/caramel-2, base commit f44268ee688ffb1d857c65905e0e35a5e5dd30f8):
+#   - cache WAV durations by file stat across /api/list requests.
+#   - harden Windows path/file serving, UTF-8 JSON input, local bind and shutdown,
+#     and accept --backend/--device/--dtype for the PyTorch backend.
+
 """Caramel-2's local web page."""
 
 import argparse
 import json
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import soundfile as sf
 
-from caramel import OUT_DIR, VOICES, CaramelEngine
+from caramel import BACKENDS, DEVICES, DTYPES, OUT_DIR, VOICES, CaramelEngine
 
 MAX_REQUEST_BYTES = 1_000_000
+HOST = "127.0.0.1"
 
 HTML = r"""<!doctype html>
 <html lang="en">
@@ -406,16 +414,40 @@ loadList();
 """
 
 
+_DURATION_CACHE = {}
+_DURATION_CACHE_LOCK = threading.Lock()
+
+
 def _list_generations():
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    items = []
-    for p in sorted(OUT_DIR.glob("*.wav"), key=lambda x: x.stat().st_mtime, reverse=True):
-        try:
-            info = sf.info(str(p))
-            items.append({"name": p.name, "duration": info.duration})
-        except Exception:
-            continue
-    return items
+    out_dir = Path(OUT_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = str(out_dir)
+    with _DURATION_CACHE_LOCK:
+        entries = []
+        present = set()
+        for p in out_dir.glob("*.wav"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            key = (cache_dir, p.name)
+            present.add(key)
+            cached = _DURATION_CACHE.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                duration = cached[2]
+            else:
+                try:
+                    duration = sf.info(str(p)).duration
+                except Exception:
+                    _DURATION_CACHE.pop(key, None)
+                    continue
+                _DURATION_CACHE[key] = (st.st_mtime_ns, st.st_size, duration)
+            entries.append((st.st_mtime, p.name, duration))
+        for key in list(_DURATION_CACHE):
+            if key[0] == cache_dir and key not in present:
+                del _DURATION_CACHE[key]
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [{"name": name, "duration": duration} for _, name, duration in entries]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -432,15 +464,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/":
+        path = urlsplit(self.path).path
+        if path == "/":
             self._send(200, "text/html; charset=utf-8", HTML.encode("utf-8"))
-        elif self.path == "/api/list":
+        elif path == "/api/list":
             self._send(200, "application/json", json.dumps({"items": _list_generations()}).encode("utf-8"))
-        elif self.path.startswith("/generations/"):
-            name = Path(unquote(self.path[len("/generations/"):])).name
-            f = OUT_DIR / name
-            if f.is_file() and f.suffix == ".wav":
-                self._send(200, "audio/wav", f.read_bytes())
+        elif path.startswith("/generations/"):
+            raw_name = unquote(path[len("/generations/"):]).replace("\\", "/")
+            name = Path(raw_name).name
+            f = Path(OUT_DIR) / name
+            try:
+                allowed = bool(name) and name not in (".", "..") and f.is_file() and f.suffix.lower() == ".wav"
+                data = f.read_bytes() if allowed else None
+            except OSError:
+                data = None
+            if data is not None:
+                self._send(200, "audio/wav", data)
             else:
                 self.send_error(404)
         else:
@@ -450,14 +489,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._from_local_page():
             self._send(403, "application/json", b'{"error":"Use the local page."}')
             return
-        if self.path != "/api/generate":
+        if urlsplit(self.path).path != "/api/generate":
             self._send(404, "application/json", b'{"error":"Not found"}')
             return
         try:
             n = int(self.headers.get("Content-Length", 0))
             if not 0 < n <= MAX_REQUEST_BYTES:
                 raise ValueError("The text is empty or too long.")
-            req = json.loads(self.rfile.read(n))
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
             text = str(req.get("text", "")).strip()
             voice = req.get("voice", VOICES[0])
             style = req.get("style", "normal")
@@ -477,19 +516,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def _from_local_page(self):
         # Other websites must not be able to use the model.
-        host = self.headers.get("Host")
+        host = (self.headers.get("Host") or "").strip().lower()
         port = self.server.server_port
+        origin = self.headers.get("Origin")
+        origin_ok = origin is None or origin.strip().lower() == f"http://{host}"
         return (host in (f"127.0.0.1:{port}", f"localhost:{port}")
-                and self.headers.get("Origin") in (None, f"http://{host}")
+                and origin_ok
                 and self.headers.get_content_type() == "application/json")
+
+
+class CaramelHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows SO_REUSEADDR allows another process to bind the same port;
+    # keep exclusive binding there instead.
+    allow_reuse_address = sys.platform != "win32"
 
 
 def main():
     parser = argparse.ArgumentParser(description="Caramel-2 local web interface.")
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--backend", choices=BACKENDS, default=None,
+                        help="Inference backend (default: CARAMEL_BACKEND or auto).")
+    parser.add_argument("--device", choices=DEVICES, default="auto",
+                        help="Device for the torch backend (default: auto).")
+    parser.add_argument("--dtype", choices=DTYPES, default=None,
+                        help="Acoustic model dtype for the torch backend (default: fp32 on CPU, bf16 on supported CUDA).")
     args = parser.parse_args()
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        server = CaramelHTTPServer((HOST, args.port), Handler)
     except OSError as exc:
         parser.error(f"can't use port {args.port} ({exc.strerror}). Try another one with --port.")
 
@@ -497,8 +551,19 @@ def main():
     t0 = time.perf_counter()
     # MLX arrays belong to the thread that made them, so one thread loads and runs the model.
     model = ThreadPoolExecutor(max_workers=1)
-    engine = model.submit(CaramelEngine).result()
-    print(f"Ready in {time.perf_counter() - t0:.2f}s. Open http://127.0.0.1:{args.port}", flush=True)
+    try:
+        engine = model.submit(
+            CaramelEngine, backend=args.backend, device=args.device, dtype=args.dtype,
+        ).result()
+    except (ValueError, RuntimeError) as exc:
+        server.server_close()
+        model.shutdown(wait=False, cancel_futures=True)
+        parser.error(str(exc))
+    except BaseException:
+        server.server_close()
+        model.shutdown(wait=False, cancel_futures=True)
+        raise
+    print(f"Ready in {time.perf_counter() - t0:.2f}s. Open http://{HOST}:{args.port}", flush=True)
 
     server.engine = engine
     server.model = model
@@ -507,7 +572,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        try:
+            server.server_close()
+        finally:
+            model.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

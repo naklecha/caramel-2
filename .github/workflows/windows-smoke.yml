@@ -1,0 +1,56 @@
+name: windows-smoke
+
+on:
+  push:
+    branches: [main, feat/windows-torch-backend]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows-synthetic:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg (for Opus pipeline tests)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
+
+      - name: Install CPU PyTorch and Windows dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-windows.txt
+
+      - name: Compile modules
+        shell: pwsh
+        run: python -m py_compile caramel.py caramel_mlx.py caramel_torch.py web.py bench.py
+
+      - name: CLI help smoke (no eager MLX/Torch import)
+        shell: pwsh
+        run: |
+          python caramel.py --help
+          python web.py --help
+          python bench.py --help
+
+      - name: Run synthetic and simulated-Windows tests (no weights download)
+        shell: pwsh
+        run: |
+          python -m unittest -v `
+            tests.test_windows_compat `
+            tests.test_torch_parity.TorchSyntheticSmokeTests `
+            tests.test_torch_parity.TorchDeviceDtypeTests `
+            tests.test_optimizations.LazyImportTests `
+            tests.test_optimizations.FfmpegPipelineTests `
+            tests.test_optimizations.ScoreTests `
+            tests.test_optimizations.WebTests

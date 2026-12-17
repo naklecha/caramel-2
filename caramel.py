@@ -1,22 +1,28 @@
-"""Caramel-2: text to speech on Apple Silicon, with MLX."""
+# Modified 2026-12-17 by caramel-2-recomped contributors (fork of
+# naklecha/caramel-2, base commit f44268ee688ffb1d857c65905e0e35a5e5dd30f8):
+#   - lazy-import scipy/pyloudnorm/soundfile/tokenizers to reduce cold start time
+#   - batch time_table sin embeddings / MLP call
+#   - pipeline ffmpeg Opus encode/decode subprocesses
+#   - use minimal fast FFT length for candidate autocorrelation
+#   - make MLX backend lazy and add an optional PyTorch backend selector
+#   - cross-platform ffmpeg/PATH/encoding hardening for native Windows
+
+"""Caramel-2: text to speech on Apple Silicon (MLX) or CPU/CUDA (PyTorch)."""
 
 import argparse
+import importlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
-import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
-import pyloudnorm as pyln
-import soundfile as sf
-from scipy import ndimage, signal
-from tokenizers import Tokenizer
 
 ROOT = Path(__file__).resolve().parent
 WEIGHTS = ROOT if (ROOT / "model.safetensors").exists() else ROOT / "weights"
@@ -43,6 +49,56 @@ AUDIO_START_ID = 101
 PAUSE_TOKENS = {"<p:200>": 73442, "<p:500>": 73443, "<p:900>": 73444}
 PAUSE_RE = re.compile("(" + "|".join(map(re.escape, PAUSE_TOKENS)) + ")")
 
+BACKENDS = ("auto", "mlx", "torch")
+DEVICES = ("auto", "cpu", "cuda")
+DTYPES = ("fp32", "bf16")
+
+
+# ---------------------------------------------------------------------------
+# Backend selection (lazy: importing caramel never imports mlx or torch)
+# ---------------------------------------------------------------------------
+
+def resolve_backend(backend: Optional[str] = None) -> str:
+    value = backend if backend is not None else os.environ.get("CARAMEL_BACKEND", "auto")
+    value = str(value).strip().lower() or "auto"
+    if value not in BACKENDS:
+        raise ValueError(f"Unknown backend {value!r}. Choose from: {', '.join(BACKENDS)}")
+    if value != "auto":
+        return value
+    try:
+        import mlx.core  # noqa: F401
+        return "mlx"
+    except Exception:
+        return "torch"
+
+
+def resolve_device(device: Optional[str] = "auto") -> str:
+    value = "auto" if device is None else str(device).strip().lower()
+    if value not in DEVICES:
+        raise ValueError(f"Unknown device {value!r}. Choose from: {', '.join(DEVICES)}")
+    if value != "auto":
+        return value
+    try:
+        import torch
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+# Lazy compatibility exports for code/tests that reached into caramel.* for MLX classes.
+_MLX_EXPORTS = frozenset({
+    "mx", "nn", "RotaryTable", "Attention", "SwiGLU", "TransformerBlock", "TransformerStack",
+    "BottleneckQuantizer", "PatchEncoder", "TimeMLP", "FlowEstimator", "CaramelAcousticModel",
+    "CaramelVocoder", "MLXEngine", "_rotate_half", "_apply_rope", "_snake", "_cconv",
+})
+
+
+def __getattr__(name: str):
+    if name in _MLX_EXPORTS:
+        mod = importlib.import_module("caramel_mlx")
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # ---------------------------------------------------------------------------
 # Tokenizer
@@ -50,6 +106,8 @@ PAUSE_RE = re.compile("(" + "|".join(map(re.escape, PAUSE_TOKENS)) + ")")
 
 class CaramelTokenizer:
     def __init__(self, path: Path):
+        from tokenizers import Tokenizer
+
         self._tok = Tokenizer.from_file(str(path))
 
     def encode(self, text: str) -> List[int]:
@@ -66,346 +124,180 @@ class CaramelTokenizer:
 
 
 # ---------------------------------------------------------------------------
-# Caramel-2 Transformer Backbone
-# ---------------------------------------------------------------------------
-
-def _rotate_half(x: mx.array) -> mx.array:
-    half = x.shape[-1] // 2
-    return mx.concatenate([-x[..., half:], x[..., :half]], axis=-1)
-
-
-def _apply_rope(q: mx.array, k: mx.array, cos: mx.array, sin: mx.array) -> Tuple[mx.array, mx.array]:
-    dtype = q.dtype
-    qf, kf = q.astype(mx.float32), k.astype(mx.float32)
-    return ((qf * cos) + (_rotate_half(qf) * sin)).astype(dtype), ((kf * cos) + (_rotate_half(kf) * sin)).astype(dtype)
-
-
-class RotaryTable:
-    def __init__(self, head_dim: int, theta: float, max_pos: int, orig_max_pos: int,
-                 short_factor: List[float], long_factor: List[float], cache_len: int):
-        scale = max_pos / orig_max_pos
-        factor = math.sqrt(1.0 + math.log(scale) / math.log(orig_max_pos))
-        inv_freq = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
-        ext = np.array(long_factor if max_pos > orig_max_pos else short_factor, dtype=np.float32)
-        freqs = np.outer(np.arange(cache_len, dtype=np.float32), 1.0 / ext) * inv_freq
-        angles = np.concatenate([freqs, freqs], axis=-1)
-        self.cos = mx.array(np.cos(angles) * factor, dtype=mx.float32)
-        self.sin = mx.array(np.sin(angles) * factor, dtype=mx.float32)
-
-    def slice(self, length: int, offset: int = 0) -> Tuple[mx.array, mx.array]:
-        return self.cos[offset:offset + length], self.sin[offset:offset + length]
-
-    def at(self, pos: mx.array) -> Tuple[mx.array, mx.array]:
-        return self.cos[pos][None, None, None, :], self.sin[pos][None, None, None, :]
-
-
-class Attention(nn.Module):
-    def __init__(self, hidden: int, heads: int, kv_heads: int, head_dim: int):
-        super().__init__()
-        self.heads = heads
-        self.kv_heads = kv_heads
-        self.head_dim = head_dim
-        self.q_dim = heads * head_dim
-        self.kv_dim = kv_heads * head_dim
-        self.scale = head_dim ** -0.5
-        self.qkv_proj = nn.Linear(hidden, self.q_dim + 2 * self.kv_dim, bias=False)
-        self.o_proj = nn.Linear(self.q_dim, hidden, bias=False)
-
-    def __call__(self, x: mx.array, rope: Optional[Tuple[mx.array, mx.array]], causal: bool,
-                 past_kv: Optional[Tuple[mx.array, mx.array]] = None):
-        B, L, _ = x.shape
-        q, k, v = mx.split(self.qkv_proj(x), [self.q_dim, self.q_dim + self.kv_dim], axis=-1)
-        q = q.reshape(B, L, self.heads, self.head_dim).transpose(0, 2, 1, 3)
-        k = k.reshape(B, L, self.kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-        v = v.reshape(B, L, self.kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-        if rope is not None:
-            q, k = _apply_rope(q, k, *rope)
-        if past_kv is not None:
-            k = mx.concatenate([past_kv[0], k], axis=2)
-            v = mx.concatenate([past_kv[1], v], axis=2)
-        mask = "causal" if (causal and (L > 1 or past_kv is not None)) else None
-        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, self.q_dim)), (k, v)
-
-    def step(self, x: mx.array, rope: Optional[Tuple[mx.array, mx.array]],
-             kc: mx.array, vc: mx.array, pos: mx.array, mask: mx.array):
-        B = x.shape[0]
-        q, k, v = mx.split(self.qkv_proj(x), [self.q_dim, self.q_dim + self.kv_dim], axis=-1)
-        q = q.reshape(B, 1, self.heads, self.head_dim).transpose(0, 2, 1, 3)
-        k = k.reshape(B, 1, self.kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-        v = v.reshape(B, 1, self.kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-        if rope is not None:
-            q, k = _apply_rope(q, k, *rope)
-        idx = mx.arange(kc.shape[2], dtype=mx.int32)[None, None, :, None]
-        w = idx == pos
-        kc = mx.where(w, k, kc)
-        vc = mx.where(w, v, vc)
-        out = mx.fast.scaled_dot_product_attention(q, kc, vc, scale=self.scale, mask=mask)
-        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, 1, self.q_dim)), kc, vc
-
-
-class SwiGLU(nn.Module):
-    def __init__(self, hidden: int, intermediate: int):
-        super().__init__()
-        self.intermediate = intermediate
-        self.gate_up_proj = nn.Linear(hidden, 2 * intermediate, bias=False)
-        self.down_proj = nn.Linear(intermediate, hidden, bias=False)
-
-    def __call__(self, x: mx.array) -> mx.array:
-        g, u = mx.split(self.gate_up_proj(x), [self.intermediate], axis=-1)
-        return self.down_proj(nn.silu(g) * u)
-
-
-class TransformerBlock(nn.Module):
-    def __init__(self, hidden: int, intermediate: int, heads: int, kv_heads: int, head_dim: int, eps: float):
-        super().__init__()
-        self.self_attn = Attention(hidden, heads, kv_heads, head_dim)
-        self.mlp = SwiGLU(hidden, intermediate)
-        self.input_layernorm = nn.RMSNorm(hidden, eps=eps)
-        self.post_attention_layernorm = nn.RMSNorm(hidden, eps=eps)
-
-    def __call__(self, x: mx.array, rope, causal: bool, past_kv: Optional[Tuple[mx.array, mx.array]] = None):
-        h, kv = self.self_attn(self.input_layernorm(x), rope, causal, past_kv)
-        x = x + h
-        return x + self.mlp(self.post_attention_layernorm(x)), kv
-
-    def step(self, x: mx.array, rope, kc: mx.array, vc: mx.array, pos: mx.array, mask: mx.array):
-        h, kc, vc = self.self_attn.step(self.input_layernorm(x), rope, kc, vc, pos, mask)
-        x = x + h
-        return x + self.mlp(self.post_attention_layernorm(x)), kc, vc
-
-
-class TransformerStack(nn.Module):
-    def __init__(self, hidden: int, intermediate: int, layers: int, heads: int, kv_heads: int,
-                 head_dim: int, eps: float, vocab_size: int = 0, rope: Optional[RotaryTable] = None):
-        super().__init__()
-        if vocab_size > 0:
-            self.embed_tokens = nn.Embedding(vocab_size, hidden)
-        self.layers = [TransformerBlock(hidden, intermediate, heads, kv_heads, head_dim, eps) for _ in range(layers)]
-        self.norm = nn.RMSNorm(hidden, eps=eps)
-        self._rope = rope
-
-    def __call__(self, x: mx.array, causal: bool = True,
-                 past_kvs: Optional[Tuple[mx.array, mx.array]] = None, pos_offset: int = 0):
-        rope = self._rope.slice(x.shape[1], pos_offset) if self._rope is not None else None
-        kvs = []
-        for i, layer in enumerate(self.layers):
-            past = (past_kvs[0][i], past_kvs[1][i]) if past_kvs is not None else None
-            x, kv = layer(x, rope, causal, past)
-            kvs.append(kv)
-        return self.norm(x), kvs
-
-    def step(self, x: mx.array, kcs: List[mx.array], vcs: List[mx.array], pos: mx.array, mask: mx.array):
-        rope = self._rope.at(pos) if self._rope is not None else None
-        nks, nvs = [], []
-        for i, layer in enumerate(self.layers):
-            x, kc, vc = layer.step(x, rope, kcs[i], vcs[i], pos, mask)
-            nks.append(kc)
-            nvs.append(vc)
-        return self.norm(x), nks, nvs
-
-
-class BottleneckQuantizer(nn.Module):
-    def __init__(self, dim: int, latent_dim: int, scale: int):
-        super().__init__()
-        self.scale = float(scale)
-        self.in_proj = nn.Linear(dim, latent_dim, bias=True)
-        self.out_proj = nn.Linear(latent_dim, dim, bias=True)
-
-    def __call__(self, x: mx.array) -> mx.array:
-        h = mx.tanh(self.in_proj(x))
-        return self.out_proj(mx.round(h * self.scale) / self.scale)
-
-
-class PatchEncoder(nn.Module):
-    def __init__(self, cfg: dict, kv_heads: int, eps: float, rope: RotaryTable, feat_dim: int):
-        super().__init__()
-        h = cfg["hidden_size"]
-        self.special_token = mx.zeros((1, 1, 1, h), dtype=mx.bfloat16)
-        self.in_proj = nn.Linear(feat_dim, h, bias=True)
-        self.encoder = TransformerStack(h, cfg["intermediate_size"], cfg["num_layers"],
-                                        cfg["num_heads"], kv_heads, cfg["head_dim"], eps, rope=rope)
-
-    def __call__(self, x: mx.array) -> mx.array:
-        B, T, P, _ = x.shape
-        h = self.in_proj(x)
-        cls = mx.broadcast_to(self.special_token.astype(h.dtype), (B, T, 1, h.shape[-1]))
-        out, _ = self.encoder(mx.concatenate([cls, h], axis=2).reshape(B * T, P + 1, h.shape[-1]), causal=False)
-        return out[:, 0, :].reshape(B, T, -1)
-
-
-class TimeMLP(nn.Module):
-    def __init__(self, dim: int):
-        super().__init__()
-        self.linear_1 = nn.Linear(dim, dim, bias=True)
-        self.linear_2 = nn.Linear(dim, dim, bias=True)
-
-    def __call__(self, x: mx.array) -> mx.array:
-        return self.linear_2(nn.silu(self.linear_1(x)))
-
-
-class FlowEstimator(nn.Module):
-    def __init__(self, cfg: dict, kv_heads: int, eps: float, rope: RotaryTable, feat_dim: int):
-        super().__init__()
-        h = cfg["hidden_size"]
-        self.hidden = h
-        self.in_proj = nn.Linear(feat_dim, h, bias=True)
-        self.cond_proj = nn.Linear(feat_dim, h, bias=True)
-        self.out_proj = nn.Linear(h, feat_dim, bias=True)
-        self.time_mlp = TimeMLP(h)
-        self.delta_time_mlp = TimeMLP(h)
-        self.decoder = TransformerStack(h, cfg["intermediate_size"], cfg["num_layers"],
-                                        cfg["num_heads"], kv_heads, cfg["head_dim"], eps, rope=rope)
-
-    def _sin_emb(self, val: float) -> mx.array:
-        half = self.hidden // 2
-        freq = np.exp(np.arange(half, dtype=np.float32) * -(math.log(10000.0) / (half - 1)))
-        ang = 1000.0 * float(val) * freq
-        return mx.array(np.concatenate([np.sin(ang), np.cos(ang)])[None, :], dtype=mx.bfloat16)
-
-    def time_table(self, t_span: np.ndarray) -> mx.array:
-        dt0 = self.delta_time_mlp(self._sin_emb(0.0))
-        table = mx.stack([self.time_mlp(self._sin_emb(float(t))) + dt0 for t in t_span[:-1]], axis=0)[:, :, None, :]
-        mx.eval(table)
-        return table
-
-    def velocity(self, x: mx.array, both_mu: mx.array, t_emb: mx.array, both_cond: mx.array) -> mx.array:
-        xp = self.in_proj(x)
-        seq = mx.concatenate([both_mu, mx.broadcast_to(t_emb, (both_mu.shape[0], 1, self.hidden)), both_cond,
-                              mx.concatenate([xp, xp], axis=0)], axis=1)
-        hidden, _ = self.decoder(seq, causal=False)
-        return self.out_proj(hidden[:, both_cond.shape[1] + both_mu.shape[1] + 1:, :])
-
-
-class CaramelAcousticModel(nn.Module):
-    def __init__(self, cfg: dict):
-        super().__init__()
-        b = cfg["backbone"]
-        lm_rope = RotaryTable(b["head_dim"], b["rope_theta"], b["max_pos"], b["rope_orig_max_pos"],
-                              b["rope_short_factor"], b["rope_long_factor"], cfg["max_length"])
-        local_rope = RotaryTable(cfg["flow"]["head_dim"], b["rope_theta"], b["max_pos"], b["rope_orig_max_pos"],
-                                 b["rope_short_factor"], b["rope_long_factor"], 64)
-        self.base_lm = TransformerStack(b["hidden_size"], b["intermediate_size"], b["num_layers"],
-                                        b["num_heads"], b["num_kv_heads"], b["head_dim"], b["rms_eps"],
-                                        vocab_size=b["vocab_size"], rope=lm_rope)
-        self.residual_lm = TransformerStack(b["hidden_size"], b["intermediate_size"], b["residual_layers"],
-                                            b["num_heads"], b["num_kv_heads"], b["head_dim"], b["rms_eps"],
-                                            rope=None if b["residual_no_rope"] else lm_rope)
-        self.feat_encoder = PatchEncoder(cfg["encoder"], b["num_kv_heads"], b["rms_eps"], local_rope, cfg["feat_dim"])
-        self.estimator = FlowEstimator(cfg["flow"], b["num_kv_heads"], b["rms_eps"], local_rope, cfg["feat_dim"])
-        self.fsq_layer = BottleneckQuantizer(b["hidden_size"], cfg["fsq_dim"], cfg["fsq_scale"])
-        self.enc_to_lm_proj = nn.Linear(cfg["encoder"]["hidden_size"], b["hidden_size"], bias=True)
-        self.lm_to_dit_proj = nn.Linear(b["hidden_size"], cfg["flow"]["hidden_size"], bias=True)
-        self.res_to_dit_proj = nn.Linear(b["hidden_size"], cfg["flow"]["hidden_size"], bias=True)
-        self.fusion_concat_proj = nn.Linear(b["hidden_size"] * 2, b["hidden_size"], bias=True)
-        self.stop_proj = nn.Linear(b["hidden_size"], b["hidden_size"], bias=True)
-        self.stop_head = nn.Linear(b["hidden_size"], 2, bias=False)
-
-    def load_checkpoint(self, path: Path) -> None:
-        raw = mx.load(str(path))
-        renamed = {(k[len("feat_decoder."):] if k.startswith("feat_decoder.estimator.") else k): v.astype(mx.bfloat16)
-                   for k, v in raw.items()}
-        # Fuse projection weights for Apple Silicon inference
-        fused = {}
-        consumed = set()
-        for k in list(renamed.keys()):
-            if k in consumed:
-                continue
-            if k.endswith(".self_attn.q_proj.weight"):
-                pre = k[:-len("q_proj.weight")]
-                qk, kk, vk = pre + "q_proj.weight", pre + "k_proj.weight", pre + "v_proj.weight"
-                fused[pre + "qkv_proj.weight"] = mx.concatenate([renamed[qk], renamed[kk], renamed[vk]], axis=0)
-                consumed.update((qk, kk, vk))
-            elif k.endswith(".mlp.gate_proj.weight"):
-                pre = k[:-len("gate_proj.weight")]
-                gk, uk = pre + "gate_proj.weight", pre + "up_proj.weight"
-                fused[pre + "gate_up_proj.weight"] = mx.concatenate([renamed[gk], renamed[uk]], axis=0)
-                consumed.update((gk, uk))
-            elif not k.endswith((".self_attn.k_proj.weight", ".self_attn.v_proj.weight", ".mlp.up_proj.weight")):
-                fused[k] = renamed[k]
-        self.load_weights(list(fused.items()), strict=True)
-        mx.eval(self.parameters())
-
-
-# ---------------------------------------------------------------------------
-# Caramel-2 Audio Vocoder
-# ---------------------------------------------------------------------------
-
-def _snake(x: mx.array, a: mx.array) -> mx.array:
-    s = mx.sin(a * x)
-    return x + (1.0 / (a + 1e-9)) * (s * s)
-
-
-def _cconv(x: mx.array, w: mx.array, b: mx.array, pad: int, dil: int = 1, groups: int = 1) -> mx.array:
-    if pad > 0:
-        x = mx.pad(x, [(0, 0), (pad, 0), (0, 0)])
-    return mx.conv1d(x, w, stride=1, padding=0, dilation=dil, groups=groups) + b
-
-
-class CaramelVocoder:
-    def __init__(self, path: Path, rates: List[int]):
-        sd = {k: v.astype(mx.float32) for k, v in mx.load(str(path)).items()}
-        self.rates = rates
-        self.in0_w, self.in0_b, self.in0_g = sd["in0.w"], sd["in0.b"], int(sd["in0.w"].shape[0])
-        self.in1_w, self.in1_b = sd["in1.w"], sd["in1.b"]
-        self.blocks = []
-        for bi, stride in enumerate(rates):
-            bp = f"b{bi}"
-            pad = math.ceil(stride / 2)
-            rus = []
-            for ri, dil in enumerate((1, 3, 9)):
-                rp = f"{bp}.r{ri}"
-                rus.append((sd[f"{rp}.a0"], sd[f"{rp}.w1"], sd[f"{rp}.b1"], int(sd[f"{rp}.w1"].shape[0]),
-                            dil, 6 * dil, sd[f"{rp}.a2"], sd[f"{rp}.w3"], sd[f"{rp}.b3"]))
-            self.blocks.append((sd[f"{bp}.sr_scale"], sd[f"{bp}.sr_bias"], sd[f"{bp}.up_a"],
-                                sd[f"{bp}.up_w"], sd[f"{bp}.up_b"], stride, pad * 2 - (stride % 2), rus))
-        self.out_a, self.out_w, self.out_b = sd["out.a"], sd["out.w"], sd["out.b"]
-        mx.eval(*sd.values())
-
-    def decode(self, latents: mx.array, state: Optional[dict] = None) -> np.ndarray:
-        """Decode a full utterance or carry convolution history between live chunks."""
-        def causal(key, x, w, b, pad, groups=1, dil=1):
-            if state is not None:
-                # The next chunk needs exactly the inputs covered by left padding.
-                if key in state:
-                    x = mx.concatenate([state[key], x], axis=1)
-                else:
-                    x = mx.pad(x, [(0, 0), (pad, 0), (0, 0)])
-                state[key] = x[:, -pad:, :]
-                pad = 0
-            return _cconv(x, w, b, pad=pad, dil=dil, groups=groups)
-
-        x = causal("in", latents.astype(mx.float32), self.in0_w, self.in0_b, 6, self.in0_g)
-        x = _cconv(x, self.in1_w, self.in1_b, pad=0)
-        for i, (sr_s, sr_b, up_a, up_w, up_b, stride, trim, rus) in enumerate(self.blocks):
-            x = _snake(x * sr_s + sr_b, up_a)
-            x = mx.conv_transpose1d(x, up_w, stride=stride, padding=0)
-            if state is not None and trim:
-                # A transposed convolution overlaps the next block by one stride.
-                # Accumulate that tail before bias or the nonlinear residual layers.
-                tail = x[:, -trim:, :]
-                x = x[:, :-trim, :]
-                if i in state:
-                    x = mx.concatenate([x[:, :trim, :] + state[i], x[:, trim:, :]], axis=1)
-                state[i] = tail
-            elif trim:
-                x = x[:, :-trim, :]
-            x = x + up_b
-            for j, (a0, w1, b1, g1, dil, pad, a2, w3, b3) in enumerate(rus):
-                y = causal((i, j), _snake(x, a0), w1, b1, pad, g1, dil)
-                x = x + _cconv(_snake(y, a2), w3, b3, pad=0)
-            if state is None:
-                mx.eval(x)
-        x = mx.tanh(causal("out", _snake(x, self.out_a), self.out_w, self.out_b, 6))
-        mx.eval(x, state or {})
-        return np.array(x[0, :, 0], dtype=np.float32)
-
-
-# ---------------------------------------------------------------------------
 # Output Voice Conditioning & Loudness Mastering
 # ---------------------------------------------------------------------------
 
+def _ffmpeg_hint() -> str:
+    if sys.platform == "win32":
+        return (
+            "Install ffmpeg with libopus (for example: winget install Gyan.FFmpeg), "
+            "open a new terminal so PATH is refreshed, and confirm `ffmpeg -encoders` lists libopus."
+        )
+    if sys.platform == "darwin":
+        return "Install ffmpeg with libopus (for example: brew install ffmpeg)."
+    return "Install ffmpeg with libopus using your package manager and make sure ffmpeg is on PATH."
+
+
+def _find_ffmpeg(required: bool = True) -> Optional[str]:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg and sys.platform == "darwin":
+        for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+            if Path(candidate).is_file():
+                ffmpeg = candidate
+                break
+    if not ffmpeg and required:
+        raise RuntimeError(f"ffmpeg was not found on PATH. {_ffmpeg_hint()}")
+    return ffmpeg
+
+
+def _write_all(stream, data: bytes) -> None:
+    view = memoryview(data)
+    while len(view):
+        n = stream.write(view)
+        if not n:
+            raise OSError("short write to ffmpeg stdin")
+        view = view[n:]
+
+
+def _ffmpeg_opus_roundtrip(ff: List[str], fmt: List[str], pcm: bytes) -> bytes:
+    """Encode raw f32le PCM with libopus and decode it back, overlapping both ffmpeg processes.
+
+    Uses separate explicit pipes and drains stdin/stdout/stderr on dedicated threads so
+    small Windows anonymous pipe buffers cannot deadlock the encoder/decoder pipeline.
+    """
+    import threading
+
+    enc_cmd = ff + fmt + ["-i", "-", "-c:a", "libopus", "-application", "voip", "-b:a", "48k",
+                          "-frame_duration", "20", "-vbr", "on", "-f", "ogg", "-"]
+    dec_cmd = ff + ["-f", "ogg", "-c:a", "libopus", "-i", "-"] + fmt + ["-"]
+    encoder = subprocess.Popen(
+        enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        shell=False, bufsize=0,
+    )
+    try:
+        decoder = subprocess.Popen(
+            dec_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            shell=False, bufsize=0,
+        )
+    except BaseException:
+        try:
+            encoder.kill()
+        except OSError:
+            pass
+        encoder.wait()
+        for stream in (encoder.stdin, encoder.stdout, encoder.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+        raise
+
+    decoded_chunks: List[bytes] = []
+    enc_err_chunks: List[bytes] = []
+    dec_err_chunks: List[bytes] = []
+    errors: List[Tuple[str, BaseException]] = []
+    closed = set()
+
+    def _close(name, stream):
+        if name in closed:
+            return
+        closed.add(name)
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+    def _drain(stream, chunks, label):
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        except Exception as exc:
+            errors.append((label, exc))
+
+    def _feed():
+        try:
+            _write_all(encoder.stdin, pcm)
+        except (BrokenPipeError, OSError) as exc:
+            if not isinstance(exc, BrokenPipeError):
+                errors.append(("pcm writer", exc))
+        except Exception as exc:
+            errors.append(("pcm writer", exc))
+        finally:
+            _close("enc.in", encoder.stdin)
+
+    def _pump():
+        try:
+            while True:
+                chunk = encoder.stdout.read(65536)
+                if not chunk:
+                    break
+                _write_all(decoder.stdin, chunk)
+        except (BrokenPipeError, OSError) as exc:
+            if not isinstance(exc, BrokenPipeError):
+                errors.append(("encoder->decoder pump", exc))
+            # Decoder exited early: keep draining the encoder so it can exit cleanly.
+            try:
+                while encoder.stdout.read(65536):
+                    pass
+            except Exception:
+                pass
+        except Exception as exc:
+            errors.append(("encoder->decoder pump", exc))
+        finally:
+            _close("dec.in", decoder.stdin)
+
+    threads = [
+        threading.Thread(target=_feed, name="caramel-ffmpeg-feed", daemon=False),
+        threading.Thread(target=_pump, name="caramel-ffmpeg-pump", daemon=False),
+        threading.Thread(target=_drain, args=(decoder.stdout, decoded_chunks, "decoder stdout"), daemon=False),
+        threading.Thread(target=_drain, args=(encoder.stderr, enc_err_chunks, "encoder stderr"), daemon=False),
+        threading.Thread(target=_drain, args=(decoder.stderr, dec_err_chunks, "decoder stderr"), daemon=False),
+    ]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        encoder.wait()
+        decoder.wait()
+    finally:
+        for proc in (encoder, decoder):
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        for name, stream in (
+            ("enc.in", encoder.stdin), ("enc.out", encoder.stdout), ("enc.err", encoder.stderr),
+            ("dec.in", decoder.stdin), ("dec.out", decoder.stdout), ("dec.err", decoder.stderr),
+        ):
+            _close(name, stream)
+
+    enc_err = b"".join(enc_err_chunks)
+    dec_err = b"".join(dec_err_chunks)
+    if encoder.returncode != 0 or decoder.returncode != 0 or errors:
+        err = enc_err + dec_err
+        if errors:
+            err += repr(errors).encode("utf-8", "replace")
+        raise subprocess.CalledProcessError(
+            encoder.returncode or decoder.returncode or 1,
+            enc_cmd if encoder.returncode else dec_cmd,
+            output=b"".join(decoded_chunks), stderr=err,
+        )
+    return b"".join(decoded_chunks)
+
+
 def _master_audio(audio: np.ndarray, rate: int = SAMPLE_RATE, target_lufs: float = -16.0) -> np.ndarray:
+    import pyloudnorm as pyln
+    from scipy import ndimage, signal
+
     x = np.asarray(audio, dtype=np.float64)
     if np.max(np.abs(x)) < 0.001:
         return x.astype(np.float32)
@@ -421,18 +313,12 @@ def _master_audio(audio: np.ndarray, rate: int = SAMPLE_RATE, target_lufs: float
                        [1.0 + alpha / a, mid, 1.0 - alpha / a], y)
 
     # Output voice conditioning
-    ffmpeg = shutil.which("ffmpeg") or ("/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else None)
-    if ffmpeg:
-        scale = min(1.0, 0.80 / max(float(np.max(np.abs(y))), 1e-9))
-        fmt = ["-f", "f32le", "-ar", str(rate), "-ac", "1"]
-        ff = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
-        enc = subprocess.check_output(
-            ff + fmt + ["-i", "-", "-c:a", "libopus", "-application", "voip", "-b:a", "48k",
-                        "-frame_duration", "20", "-vbr", "on", "-f", "ogg", "-"],
-            input=(y * scale).astype("<f4").tobytes(),
-        )
-        dec = subprocess.check_output(ff + ["-f", "ogg", "-c:a", "libopus", "-i", "-"] + fmt + ["-"], input=enc)
-        y = np.frombuffer(dec, "<f4").astype(np.float64)[:len(y)] / scale
+    ffmpeg = _find_ffmpeg()
+    scale = min(1.0, 0.80 / max(float(np.max(np.abs(y))), 1e-9))
+    fmt = ["-f", "f32le", "-ar", str(rate), "-ac", "1"]
+    ff = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    dec = _ffmpeg_opus_roundtrip(ff, fmt, (y * scale).astype("<f4").tobytes())
+    y = np.frombuffer(dec, "<f4").astype(np.float64)[:len(y)] / scale
 
     # Single-gain -16 LUFS normalization with smooth transient true-peak limiter (preserves natural dynamics)
     padded = np.pad(y, (0, max(0, round(rate * 0.4) - len(y))))
@@ -465,7 +351,7 @@ def _master_audio(audio: np.ndarray, rate: int = SAMPLE_RATE, target_lufs: float
 
 
 # ---------------------------------------------------------------------------
-# High-Level Caramel-2 Engine
+# High-Level Caramel-2 Engine (shared between MLX and PyTorch backends)
 # ---------------------------------------------------------------------------
 
 def _guidance_schedule(n_steps: int, name: str = "cosine125_180") -> Tuple[np.ndarray, np.ndarray, int]:
@@ -484,10 +370,29 @@ def _guidance_schedule(n_steps: int, name: str = "cosine125_180") -> Tuple[np.nd
     return t, np.array(w, dtype=np.float32), zero
 
 
+def _next_fast_len(n: int) -> int:
+    """Smallest 2^a * 3^b * 5^c integer >= n (fast sizes for pocketfft)."""
+    best = 1 << (n - 1).bit_length()
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            p = p35
+            while p < n:
+                p *= 2
+            if p < best:
+                best = p
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
 def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_RATE) -> int:
     """Rank batched candidates by single-voice clarity, clean pauses, speaker match, and pace consensus."""
     if len(candidates) == 1:
         return 0
+
+    from scipy import signal
 
     if ref_feat.ndim == 1:
         ref_vec = ref_feat.astype(np.float32)
@@ -499,8 +404,11 @@ def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_R
 
     sos_voice = signal.butter(3, [80.0, 3400.0], btype="bandpass", fs=sr, output="sos")
     sos_mid = signal.butter(3, [150.0, 3400.0], btype="bandpass", fs=sr, output="sos")
-    win, hop, nfft = int(0.030 * sr), int(0.010 * sr), 4096
+    win, hop = int(0.030 * sr), int(0.010 * sr)
     lag_lo, lag_hi, fry_lag = int(sr / 400), int(sr / 65), int(sr / 79)
+    # Circular autocorrelation equals linear autocorrelation for lags < lag_hi
+    # when nfft >= win + lag_hi (no wrap-around), so 4096 is unnecessarily large.
+    nfft = _next_fast_len(win + lag_hi)
 
     clean_durs = [len(w) / sr for _, w, stopped in candidates if stopped]
     all_durs = [len(w) / sr for _, w, _ in candidates]
@@ -562,238 +470,67 @@ def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_R
 
 
 class CaramelEngine:
-    def __init__(self, weights_dir: Path = WEIGHTS):
-        # Keep macOS responsive on unified-memory Macs
-        mx.set_memory_limit(6 * 1024**3)
-        mx.set_cache_limit(256 * 1024**2)
-
-        self.cfg = json.loads((weights_dir / "config.json").read_text())
+    def __init__(self, weights_dir: Path = WEIGHTS, backend: Optional[str] = None,
+                 device: str = "auto", dtype: Optional[str] = None):
+        self.backend_name = resolve_backend(backend)
+        self.weights_dir = Path(weights_dir)
+        self.cfg = json.loads((self.weights_dir / "config.json").read_text(encoding="utf-8"))
         self.patch_size = int(self.cfg["patch_size"])
         self.feat_dim = int(self.cfg["feat_dim"])
         self.max_length = int(self.cfg["max_length"])
+        self.tokenizer = CaramelTokenizer(self.weights_dir / "tokenizer.json")
 
-        self.tokenizer = CaramelTokenizer(weights_dir / "tokenizer.json")
-        raw_voices = mx.load(str(weights_dir / "voices.safetensors"))
-        self.voices: Dict[str, Dict[str, object]] = {
-            v: {
-                "bk": raw_voices[f"{v}.bk"].astype(mx.bfloat16),
-                "bv": raw_voices[f"{v}.bv"].astype(mx.bfloat16),
-                "rk": raw_voices[f"{v}.rk"].astype(mx.bfloat16),
-                "rv": raw_voices[f"{v}.rv"].astype(mx.bfloat16),
-                "vec": np.array(raw_voices[f"{v}.vec"], dtype=np.float32),
-            }
-            for v in VOICES
-            if f"{v}.bk" in raw_voices
-        }
-        self.model = CaramelAcousticModel(self.cfg)
-        self.model.load_checkpoint(weights_dir / "model.safetensors")
-        self.vocoder = CaramelVocoder(weights_dir / "vocoder.safetensors", self.cfg["vocoder_rates"])
+        if self.backend_name == "mlx":
+            if device not in (None, "auto") or dtype not in (None, "auto"):
+                raise ValueError("--device and --dtype are only supported with the torch backend")
+            try:
+                mod = importlib.import_module("caramel_mlx")
+            except Exception as exc:
+                raise RuntimeError(
+                    "The MLX backend requires the 'mlx' package. Install requirements.txt on Apple "
+                    "Silicon, use --backend torch on Windows/Linux/CUDA, or install mlx-cpu on Linux."
+                ) from exc
+            self._impl = mod.MLXEngine(self.weights_dir, self.cfg, self.tokenizer)
+        else:
+            try:
+                mod = importlib.import_module("caramel_torch")
+            except ImportError as exc:
+                raise RuntimeError(
+                    "The PyTorch backend requires 'torch' and 'safetensors'. "
+                    "Install requirements-windows.txt (or pip install torch safetensors) and retry."
+                ) from exc
+            self._impl = mod.TorchEngine(
+                self.weights_dir, self.cfg, self.tokenizer, device=device, dtype=dtype,
+            )
 
-        self._flow_steps: Dict[int, object] = {}
-        self._ar_steps: Dict[Tuple[int, int], object] = {}
-        self._sched_cache: Dict[Tuple[int, str], Tuple[mx.array, mx.array, mx.array, int]] = {}
+        # Expose backend attributes for compatibility with existing callers/benchmarks.
+        self.model = self._impl.model
+        self.vocoder = self._impl.vocoder
+        self.voices = self._impl.voices
+        self.device = getattr(self._impl, "device", None)
+        self.torch_dtype = getattr(self._impl, "torch_dtype", None)
 
     def _get_schedule(self, n_steps: int, schedule: str = "cosine125_180"):
-        key = (n_steps, schedule)
-        if key not in self._sched_cache:
-            t_span, w_np, zero = _guidance_schedule(n_steps, schedule)
-            dts = mx.array(t_span[:-1] - t_span[1:], dtype=mx.float32)
-            ws = mx.array(w_np, dtype=mx.float32)
-            t_embs = self.model.estimator.time_table(t_span)
-            mx.eval(dts, ws, t_embs)
-            self._sched_cache[key] = (dts, ws, t_embs, zero)
-        return self._sched_cache[key]
+        return self._impl._get_schedule(n_steps, schedule)
 
-    def _get_flow_step(self, batch_size: int = 1):
-        if batch_size not in self._flow_steps:
-            est = self.model.estimator
-            b = int(batch_size)
-
-            def step(x, both_mu, t_emb, both_cond, w_s, dt_s):
-                vel = est.velocity(x, both_mu, t_emb, both_cond)
-                pos_v, neg_v = vel[:b], vel[b:]
-                pf, nf = pos_v.astype(mx.float32).reshape(b, -1), neg_v.astype(mx.float32).reshape(b, -1)
-                st = (mx.sum(pf * nf, axis=1, keepdims=True) / (mx.sum(nf * nf, axis=1, keepdims=True) + 1e-8))
-                base = neg_v * st.reshape(b, 1, 1).astype(pos_v.dtype)
-                guided = base + (w_s * (pos_v - base).astype(mx.float32)).astype(pos_v.dtype)
-                return x - dt_s.astype(x.dtype) * guided
-
-            self._flow_steps[batch_size] = mx.compile(step)
-        return self._flow_steps[batch_size]
-
-    def _get_ar_step(self, cache_len: int, batch_size: int = 1):
-        key = (cache_len, batch_size)
-        if key not in self._ar_steps:
-            m = self.model
-            nb, nr = len(m.base_lm.layers), len(m.residual_lm.layers)
-
-            def step(lm_h, pred_feat, pos, *caches):
-                bk, bv = list(caches[:nb]), list(caches[nb:2 * nb])
-                rk, rv = list(caches[2 * nb:2 * nb + nr]), list(caches[2 * nb + nr:])
-                stop = mx.argmax(m.stop_head(nn.silu(m.stop_proj(lm_h))), axis=-1)
-                emb = m.enc_to_lm_proj(m.feat_encoder(pred_feat[:, None, :, :]))
-                idx = mx.arange(cache_len, dtype=mx.int32)
-                mask = mx.where(idx <= pos, mx.array(0.0, dtype=mx.bfloat16),
-                                mx.array(-1e9, dtype=mx.bfloat16))[None, None, None, :]
-                nlm, nbk, nbv = m.base_lm.step(emb, bk, bv, pos, mask)
-                nlm_q = m.fsq_layer(nlm)
-                rin = m.fusion_concat_proj(mx.concatenate([nlm_q, emb], axis=-1))
-                nres, nrk, nrv = m.residual_lm.step(rin, rk, rv, pos, mask)
-                return (stop, nlm_q[:, 0, :], nres[:, 0, :], *nbk, *nbv, *nrk, *nrv)
-
-            self._ar_steps[key] = mx.compile(step)
-        return self._ar_steps[key]
-
-    def _prepare_prefix(self, text: str, voice: str, style: str, schedule: str):
-        if voice not in self.voices:
-            raise ValueError(f"Unknown voice {voice!r}. Choose from: {', '.join(VOICES)}")
-        if style not in STYLES:
-            raise ValueError(f"Unknown tone {style!r}. Choose from: {', '.join(STYLES)}")
-        if schedule not in SCHEDULES:
-            raise ValueError(f"Unknown schedule {schedule!r}. Choose from: {', '.join(SCHEDULES)}")
-
-        prompt_text = f"({STYLES[style]}){text}" if STYLES[style] else text
-        text_ids = self.tokenizer.encode(prompt_text) + [AUDIO_START_ID]
-        v = self.voices[voice]
-        ref_prefix_len = int(v["bk"].shape[3])
-
-        prefix_len = ref_prefix_len + len(text_ids)
-        cap = min(4096, 6 * (len(text_ids) - 1) + 10)
-        cache_len = 512
-        while cache_len < prefix_len + cap + 4:
-            cache_len *= 2
-        cache_len = min(cache_len, self.max_length)
-        cap = min(cap, max(1, cache_len - prefix_len - 1))
-
-        m = self.model
-        tok_mx = mx.array(np.array(text_ids, dtype=np.int32)[None, :], dtype=mx.int32)
-        text_emb = m.base_lm.embed_tokens(tok_mx)
-        enc_out, base_kvs = m.base_lm(text_emb, causal=True, past_kvs=(v["bk"], v["bv"]), pos_offset=ref_prefix_len)
-        lm_h = enc_out[:, -1, :]
-
-        res_in = m.fusion_concat_proj(mx.concatenate([enc_out, mx.zeros_like(enc_out)], axis=-1))
-        res_out, res_kvs = m.residual_lm(res_in, causal=True, past_kvs=(v["rk"], v["rv"]), pos_offset=ref_prefix_len)
-        res_h = res_out[:, -1, :]
-
-        pad = cache_len - prefix_len
-        caches = (
-            *[mx.pad(kv[0], [(0, 0), (0, 0), (0, pad), (0, 0)]) for kv in base_kvs],
-            *[mx.pad(kv[1], [(0, 0), (0, 0), (0, pad), (0, 0)]) for kv in base_kvs],
-            *[mx.pad(kv[0], [(0, 0), (0, 0), (0, pad), (0, 0)]) for kv in res_kvs],
-            *[mx.pad(kv[1], [(0, 0), (0, 0), (0, pad), (0, 0)]) for kv in res_kvs],
-        )
-        prefix_cond = mx.zeros((1, self.patch_size, self.feat_dim), dtype=mx.bfloat16)
-        return lm_h, res_h, prefix_cond, caches, prefix_len, cap, cache_len
-
-    def _patches(self, text: str, voice: str, seed: int, steps: int, style: str,
-                 schedule: str) -> Iterator[mx.array]:
-        lm_h, res_h, prefix_cond, caches, prefix_len, cap, cache_len = self._prepare_prefix(
-            text, voice, style, schedule
-        )
-        m = self.model
-        mx.random.seed(int(seed))
-        dts, ws, t_embs, zero = self._get_schedule(steps, schedule)
-        flow_step = self._get_flow_step(1)
-        ar_step = self._get_ar_step(cache_len, 1)
-        noise = mx.random.normal((cap, 1, self.patch_size, self.feat_dim), dtype=mx.bfloat16)
-        mx.eval(lm_h, res_h, prefix_cond, noise, *caches)
-
-        for i in range(cap):
-            mu = mx.concatenate([m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)], axis=-1).reshape(1, 2, -1)
-            both_mu = mx.concatenate([mu, mx.zeros_like(mu)], axis=0)
-            cp = m.estimator.cond_proj(prefix_cond)
-            both_cond = mx.concatenate([cp, cp], axis=0)
-
-            x = noise[i]
-            for j in range(zero, steps):
-                x = flow_step(x, both_mu, t_embs[j], both_cond, ws[j], dts[j])
-            pred = x
-
-            out = ar_step(lm_h, pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
-            stop, lm_h, res_h, caches = out[0], out[1], out[2], out[3:]
-            prefix_cond = pred
-            mx.eval(stop, pred, lm_h, res_h, *caches)
-            yield pred
-            if i > 2 and int(stop[0].item()) == 1:
-                break
+    def _patches(self, text: str, voice: str, seed: int, steps: int, style: str, schedule: str):
+        return self._impl._patches(text, voice, seed, steps, style, schedule)
 
     def _patches_batch(self, text: str, voice: str, seed: int, steps: int, style: str,
                        schedule: str, batch_size: int) -> list:
-        """Generate `batch_size` seeds in parallel using one shared prefix prefill."""
-        b = max(1, min(4, int(batch_size)))
-        if b == 1:
-            seq = list(self._patches(text, voice, seed, steps, style, schedule))
-            return [(mx.concatenate(seq, axis=1), True)]
-
-        lm_h, res_h, prefix_cond, caches, prefix_len, cap, cache_len = self._prepare_prefix(
-            text, voice, style, schedule
-        )
-        m = self.model
-        lm_h = mx.repeat(lm_h, b, axis=0)
-        res_h = mx.repeat(res_h, b, axis=0)
-        prefix_cond = mx.repeat(prefix_cond, b, axis=0)
-        caches = tuple(mx.repeat(c, b, axis=0) for c in caches)
-
-        noises = []
-        for k in range(b):
-            mx.random.seed(int(seed) + k)
-            noises.append(mx.random.normal((cap, 1, self.patch_size, self.feat_dim), dtype=mx.bfloat16))
-        noise = mx.concatenate(noises, axis=1)
-
-        dts, ws, t_embs, zero = self._get_schedule(steps, schedule)
-        flow_step = self._get_flow_step(b)
-        ar_step = self._get_ar_step(cache_len, b)
-        mx.eval(lm_h, res_h, prefix_cond, noise, *caches)
-
-        seqs = [[] for _ in range(b)]
-        done = [False] * b
-        finish_lens = []
-        runaway_cap = cap
-
-        for i in range(cap):
-            mu = mx.concatenate([m.lm_to_dit_proj(lm_h), m.res_to_dit_proj(res_h)], axis=-1).reshape(b, 2, -1)
-            both_mu = mx.concatenate([mu, mx.zeros_like(mu)], axis=0)
-            cp = m.estimator.cond_proj(prefix_cond)
-            both_cond = mx.concatenate([cp, cp], axis=0)
-
-            x = noise[i]
-            for j in range(zero, steps):
-                x = flow_step(x, both_mu, t_embs[j], both_cond, ws[j], dts[j])
-            pred = x
-
-            out = ar_step(lm_h, pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
-            stop, lm_h, res_h, caches = out[0], out[1], out[2], out[3:]
-            prefix_cond = pred
-            mx.eval(stop, pred, lm_h, res_h, *caches)
-
-            stops = stop.tolist()
-            for k in range(b):
-                if not done[k]:
-                    seqs[k].append(pred[k:k + 1])
-                    if i > 2 and int(stops[k]) == 1:
-                        done[k] = True
-                        finish_lens.append(i + 1)
-
-            if all(done):
-                break
-            if len(finish_lens) >= (b + 1) // 2:
-                runaway_cap = min(cap, int(np.median(finish_lens) * 1.35) + 4)
-            if i + 1 >= runaway_cap:
-                break
-
-        return [(mx.concatenate(seqs[k], axis=1), done[k]) for k in range(b)]
+        return self._impl._patches_batch(text, voice, seed, steps, style, schedule, batch_size)
 
     def stream(self, text: str, voice: str = VOICES[0]) -> Iterator[np.ndarray]:
         """Yield contiguous mono samples as the model speaks, without writing a file."""
         state = {}
         pending = []
-        for patch in self._patches(text, voice, 697, 7, "normal", "cosine125_180"):
+        for patch in self._impl._patches(text, voice, 697, 7, "normal", "cosine125_180"):
             pending.append(patch)
             if len(pending) == 2:  # 320 ms of audio
-                yield self.vocoder.decode(mx.concatenate(pending, axis=1), state)
+                yield self._impl.decode(self._impl.concat_patches(pending), state)
                 pending.clear()
         if pending:
-            yield self.vocoder.decode(pending[0], state)
+            yield self._impl.decode(pending[0], state)
 
     def generate(self, text: str, voice: str = "caramel-2-female", seed: int = 697,
                  steps: int = 16, style: str = "normal", schedule: str = "cosine125_180",
@@ -801,14 +538,14 @@ class CaramelEngine:
         if steps < 2:
             raise ValueError("steps must be at least 2.")
         t0 = time.perf_counter()
-        raw_cands = self._patches_batch(text, voice, seed, steps, style, schedule, best_of)
+        raw_cands = self._impl._patches_batch(text, voice, seed, steps, style, schedule, best_of)
         decoded = []
-        for patches_mx, stopped in raw_cands:
-            wav = self.vocoder.decode(patches_mx)
-            decoded.append((np.array(patches_mx.astype(mx.float32), dtype=np.float32), wav, stopped))
+        for patches, stopped in raw_cands:
+            wav = self._impl.decode(patches)
+            decoded.append((self._impl.to_numpy(patches), wav, stopped))
         best_idx = _score_candidates(decoded, self.voices[voice]["vec"], SAMPLE_RATE)
         wav = _master_audio(decoded[best_idx][1], SAMPLE_RATE)
-        mx.clear_cache()
+        self._impl.clear_cache()
 
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         if output is None:
@@ -817,10 +554,13 @@ class CaramelEngine:
             while out_path.exists():
                 out_path, take = OUT_DIR / f"{name}_{take}.wav", take + 1
         else:
+            output = Path(output)
             if output.suffix.lower() != ".wav":
                 output = output.with_name(output.name + ".wav")
             out_path = output if output.is_absolute() else OUT_DIR / output.name
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        import soundfile as sf
+
         sf.write(str(out_path), wav, SAMPLE_RATE, subtype="PCM_24")
 
         elapsed = time.perf_counter() - t0
@@ -829,7 +569,9 @@ class CaramelEngine:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Caramel-2 speech synthesis on Apple Silicon (MLX).")
+    parser = argparse.ArgumentParser(
+        description="Caramel-2 speech synthesis (MLX on Apple Silicon, PyTorch on Windows/Linux/CUDA)."
+    )
     parser.add_argument("text", help="Text to speak (supports natural punctuation, um/uh, and <p:200>/<p:500>/<p:900>).")
     parser.add_argument("-v", "--voice", choices=VOICES, default="caramel-2-female", help="Voice (default: caramel-2-female).")
     parser.add_argument("--tone", choices=tuple(STYLES), default="normal", help="Delivery tone (default: normal).")
@@ -839,6 +581,12 @@ def main():
     parser.add_argument("--steps", type=int, default=16, help="Flow steps (default: 16; 10 is faster).")
     parser.add_argument("--best-of", type=int, default=4, choices=(1, 2, 3, 4),
                         help="Parallel candidates to generate and auto-select from (default: 4).")
+    parser.add_argument("--backend", choices=BACKENDS, default=None,
+                        help="Inference backend (default: CARAMEL_BACKEND or auto: mlx if importable, else torch).")
+    parser.add_argument("--device", choices=DEVICES, default="auto",
+                        help="Device for the torch backend (default: auto; MLX ignores this option).")
+    parser.add_argument("--dtype", choices=DTYPES, default=None,
+                        help="Acoustic model dtype for the torch backend (default: fp32 on CPU, bf16 on supported CUDA).")
     args = parser.parse_args()
 
     if not args.text.strip():
@@ -848,7 +596,10 @@ def main():
     if not (WEIGHTS / "model.safetensors").exists():
         parser.error(f"the model isn't in {WEIGHTS}. README.md has the download command.")
 
-    engine = CaramelEngine()
+    try:
+        engine = CaramelEngine(backend=args.backend, device=args.device, dtype=args.dtype)
+    except (ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
     path, duration, elapsed = engine.generate(args.text, voice=args.voice, seed=args.seed, steps=args.steps,
                                               style=args.tone, schedule=args.schedule, output=args.output,
                                               best_of=args.best_of)
