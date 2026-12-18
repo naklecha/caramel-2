@@ -651,6 +651,8 @@ class CaramelEngine:
             raise ValueError(f"Unknown tone {style!r}. Choose from: {', '.join(STYLES)}")
         if schedule not in SCHEDULES:
             raise ValueError(f"Unknown schedule {schedule!r}. Choose from: {', '.join(SCHEDULES)}")
+        if not text.strip():
+            raise ValueError("Input text cannot be empty.")
 
         prompt_text = f"({STYLES[style]}){text}" if STYLES[style] else text
         text_ids = self.tokenizer.encode(prompt_text) + [AUDIO_START_ID]
@@ -810,7 +812,6 @@ class CaramelEngine:
         wav = _master_audio(decoded[best_idx][1], SAMPLE_RATE)
         mx.clear_cache()
 
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
         if output is None:
             name = f"{voice}_{time.strftime('%Y%m%d_%H%M%S')}"
             out_path, take = OUT_DIR / f"{name}.wav", 2
