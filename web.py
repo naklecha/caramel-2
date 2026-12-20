@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -406,16 +407,39 @@ loadList();
 """
 
 
+_DURATION_CACHE = {}
+_DURATION_CACHE_LOCK = threading.Lock()
+
+
 def _list_generations():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    items = []
-    for p in sorted(OUT_DIR.glob("*.wav"), key=lambda x: x.stat().st_mtime, reverse=True):
-        try:
-            info = sf.info(str(p))
-            items.append({"name": p.name, "duration": info.duration})
-        except Exception:
-            continue
-    return items
+    cache_dir = str(OUT_DIR)
+    with _DURATION_CACHE_LOCK:
+        entries = []
+        present = set()
+        for p in OUT_DIR.glob("*.wav"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            key = (cache_dir, p.name)
+            present.add(key)
+            cached = _DURATION_CACHE.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                duration = cached[2]
+            else:
+                try:
+                    duration = sf.info(str(p)).duration
+                except Exception:
+                    _DURATION_CACHE.pop(key, None)
+                    continue
+                _DURATION_CACHE[key] = (st.st_mtime_ns, st.st_size, duration)
+            entries.append((st.st_mtime, p.name, duration))
+        for key in list(_DURATION_CACHE):
+            if key[0] == cache_dir and key not in present:
+                del _DURATION_CACHE[key]
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [{"name": name, "duration": duration} for _, name, duration in entries]
 
 
 class Handler(BaseHTTPRequestHandler):
