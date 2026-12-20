@@ -347,18 +347,27 @@ for (const btn of document.querySelectorAll('[data-sample]')) {
   };
 }
 
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
 function renderList(items, autoplayName = null) {
   if (!items.length) {
     listEl.innerHTML = '<p class="empty">No generations yet.</p>';
     return;
   }
-  const rows = items.map(it => `
+  const rows = items.map(it => {
+    const name = escapeHtml(it.name);
+    return `
     <tr>
-      <td class="mono">${it.name}</td>
-      <td>${it.duration.toFixed(2)} s</td>
+      <td class="mono">${name}</td>
+      <td>${Number(it.duration).toFixed(2)} s</td>
       <td><audio controls preload="metadata" src="/generations/${encodeURIComponent(it.name)}" ${it.name === autoplayName ? 'autoplay' : ''}></audio></td>
-      <td><a href="/generations/${encodeURIComponent(it.name)}" download="${it.name}">Download</a></td>
-    </tr>`).join('');
+      <td><a href="/generations/${encodeURIComponent(it.name)}" download="${name}">Download</a></td>
+    </tr>`;
+  }).join('');
   listEl.innerHTML = `<table class="wikitable"><thead><tr><th>File</th><th>Length</th><th>Audio</th><th>Save</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
