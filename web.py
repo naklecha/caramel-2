@@ -471,9 +471,11 @@ class Handler(BaseHTTPRequestHandler):
             ).result()
             body = json.dumps({"name": path.name, "duration": duration, "elapsed": elapsed}).encode("utf-8")
             self._send(200, "application/json", body)
+        except (ValueError, TypeError) as exc:
+            self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr, flush=True)
-            self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+            self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
 
     def _from_local_page(self):
         # Other websites must not be able to use the model.
