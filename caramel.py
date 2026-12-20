@@ -484,6 +484,23 @@ def _guidance_schedule(n_steps: int, name: str = "cosine125_180") -> Tuple[np.nd
     return t, np.array(w, dtype=np.float32), zero
 
 
+def _next_fast_len(n: int) -> int:
+    """Smallest 2^a * 3^b * 5^c integer >= n, the sizes pocketfft handles fastest."""
+    best = 1 << (n - 1).bit_length()
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            p = p35
+            while p < n:
+                p *= 2
+            if p < best:
+                best = p
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
 def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_RATE) -> int:
     """Rank batched candidates by single-voice clarity, clean pauses, speaker match, and pace consensus."""
     if len(candidates) == 1:
@@ -499,8 +516,11 @@ def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_R
 
     sos_voice = signal.butter(3, [80.0, 3400.0], btype="bandpass", fs=sr, output="sos")
     sos_mid = signal.butter(3, [150.0, 3400.0], btype="bandpass", fs=sr, output="sos")
-    win, hop, nfft = int(0.030 * sr), int(0.010 * sr), 4096
+    win, hop = int(0.030 * sr), int(0.010 * sr)
     lag_lo, lag_hi, fry_lag = int(sr / 400), int(sr / 65), int(sr / 79)
+    # Circular autocorrelation matches the linear one for lags < lag_hi as long
+    # as nfft >= win + lag_hi, so 4096 was larger than it needed to be.
+    nfft = _next_fast_len(win + lag_hi)
 
     clean_durs = [len(w) / sr for _, w, stopped in candidates if stopped]
     all_durs = [len(w) / sr for _, w, _ in candidates]
