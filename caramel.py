@@ -407,7 +407,7 @@ class CaramelVocoder:
 
 def _master_audio(audio: np.ndarray, rate: int = SAMPLE_RATE, target_lufs: float = -16.0) -> np.ndarray:
     x = np.asarray(audio, dtype=np.float64)
-    if np.max(np.abs(x)) < 0.001:
+    if x.size == 0 or np.max(np.abs(x)) < 0.001:
         return x.astype(np.float32)
 
     # Clean voice high-pass at 72 Hz + subtle +1 dB presence at 2.7 kHz (Q = 0.8)
