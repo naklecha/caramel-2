@@ -95,7 +95,9 @@ That saves a WAV file in `generations/`. Here's the male voice, and a tone:
 | hesitations | just type them, like `um,` or `I... I think so` |
 | pauses | `<p:200>`, `<p:500>` or `<p:900>` in the text, for a short, medium or long pause |
 | a different take | `--seed 42`, or any other number |
-| speed | `--best-of 1` makes one take instead of four |
+| speed | `--best-of 1` makes one take instead of four (1 to 4 takes) |
+| flow steps | `--steps 10` is faster than the default 16; it must be at least 2 |
+| guidance schedule | `--schedule cosine125_180` (default), `cosine130_185`, `linear120_185` or `flat125` |
 | file name | `-o hello.wav` |
 
 The pauses are hints, not timers. We measured 145 takes and only 23 landed within 0.1 seconds of the number we asked for, so if the length matters, try a few seeds.
