@@ -439,7 +439,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/generations/"):
             name = Path(unquote(self.path[len("/generations/"):])).name
             f = OUT_DIR / name
-            if f.is_file() and f.suffix == ".wav":
+            if f.is_file() and f.suffix.lower() == ".wav":
                 self._send(200, "audio/wav", f.read_bytes())
             else:
                 self.send_error(404)
