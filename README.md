@@ -102,6 +102,12 @@ The pauses are hints, not timers. We measured 145 takes and only 23 landed withi
 
 By default Caramel-2 makes four takes of every line and keeps the cleanest one.
 
+### control tokens and ffmpeg
+
+The tokenizer treats some chat-style control tokens in your text as special tokens. `<|tool_call|>`, `<|execute_start|>` and `<|execute_end|>` map to the same tokens as `<p:200>`, `<p:500>` and `<p:900>` (73442 to 73444), so pasting text from a chat transcript that contains them can add unexpected pauses. Other special tokens such as `<s>` and `<|im_start|>` are picked up in plain text too. Remove them unless you want that effect.
+
+`generate` uses `ffmpeg` when it can find it (on your `PATH` or at `/opt/homebrew/bin/ffmpeg`) to do an Opus encode/decode round trip in `_master_audio`. Without `ffmpeg` you still get a WAV file, but it will sound a little different.
+
 ## how fast it is
 
 Measured on a MacBook Pro with an M3 Pro chip:
